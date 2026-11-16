@@ -2350,6 +2350,34 @@ def redeliver_notifications(
     }
 
 
+def is_marker_valid_for_iso_week(marker_path: Path, iso_year: int, iso_week: int) -> bool:
+    """Return True if marker exists and its embedded PASS timestamp (if any) falls in (iso_year, iso_week)."""
+    if not marker_path.exists():
+        return False
+    try:
+        content = marker_path.read_text(encoding="utf-8").strip()
+    except Exception:
+        return True
+    if not content:
+        return True
+    match = re.match(r"^PASS\s+(\S+)", content)
+    if not match:
+        return True
+    ts_raw = match.group(1)
+    if ts_raw.endswith("Z"):
+        ts_raw = ts_raw[:-1] + "+00:00"
+    try:
+        dt = datetime.datetime.fromisoformat(ts_raw)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        else:
+            dt = dt.astimezone(datetime.timezone.utc)
+        m_year, m_week, _ = dt.isocalendar()
+        return (m_year, m_week) == (iso_year, iso_week)
+    except ValueError:
+        return True
+
+
 def run_advisor(
     assets_file: Path = DEFAULT_ASSETS_MD,
     notion_page_id: str = DEFAULT_NOTION_PAGE_ID,
@@ -2372,28 +2400,19 @@ def run_advisor(
     today_str = today_utc.date().isoformat()
     iso_year, iso_week, _ = today_utc.isocalendar()
     week_str = f"{iso_year}-W{iso_week:02d}"
-    legacy_week_str = today_utc.strftime("%Y-W%W")
 
     success_marker = state_dir / f"{week_str}.success"
-    legacy_success_marker = state_dir / f"{legacy_week_str}.success"
-
-    # Migration backward compatibility: if legacy marker exists for this week, recognize it
-    if not success_marker.exists() and legacy_success_marker.exists():
-        try:
-            success_marker.write_text(legacy_success_marker.read_text(encoding="utf-8"), encoding="utf-8")
-        except Exception:
-            pass
 
     existing_slack_ts = None
     if state_file.exists():
         try:
             prev_state = json.loads(state_file.read_text(encoding="utf-8"))
-            if prev_state.get("week_key") in (week_str, legacy_week_str):
+            if prev_state.get("week_key") == week_str:
                 existing_slack_ts = prev_state.get("slack_ts")
         except Exception as e:
             print(f"Warning: Failed to parse existing state.json: {e}", file=sys.stderr)
 
-    if (success_marker.exists() or legacy_success_marker.exists()) and not force and not dry_run:
+    if is_marker_valid_for_iso_week(success_marker, iso_year, iso_week) and not force and not dry_run:
         return {
             "status": "skipped",
             "message": f"本周任务已完成 (Marker: {success_marker.name})，且输入处于静默期，优雅跳过。",

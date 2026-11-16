@@ -28,6 +28,7 @@ from appsumo_buy_advisor import (
     clean_product_slug,
     explain_deal,
     fetch_candidate_deals,
+    is_marker_valid_for_iso_week,
     notify_slack_summary,
     redeliver_notifications,
     run_advisor,
@@ -1121,6 +1122,60 @@ class TestDeliveryPipeline(unittest.TestCase):
             # Marker must be created
             marker = state_dir / "2026-W46.success"
             self.assertTrue(marker.exists())
+
+    def test_is_marker_valid_for_iso_week_rejects_stale_timestamp(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            marker = Path(tmpdir) / "2026-W47.success"
+            self.assertFalse(is_marker_valid_for_iso_week(marker, 2026, 47))
+            # Stale timestamp from ISO week 46 (2026-11-09) inside W47 file must be rejected
+            marker.write_text("PASS 2026-11-09T09:07:49.473649+00:00\n", encoding="utf-8")
+            self.assertFalse(is_marker_valid_for_iso_week(marker, 2026, 47))
+            # Timestamp from ISO week 47 (2026-11-16) must be accepted
+            marker.write_text("PASS 2026-11-16T01:05:00+00:00\n", encoding="utf-8")
+            self.assertTrue(is_marker_valid_for_iso_week(marker, 2026, 47))
+
+    @mock.patch("appsumo_buy_advisor.fetch_cloud_doc_directives", return_value={})
+    @mock.patch("appsumo_buy_advisor.sync_co_maintained_notion_doc")
+    @mock.patch("appsumo_buy_advisor.fetch_candidate_deals")
+    @mock.patch("appsumo_buy_advisor.notify_slack_summary")
+    def test_run_advisor_does_not_collide_prior_iso_week_with_legacy_week(self, mock_slack, mock_deals, mock_notion_sync, mock_directives):
+        """Regression: on 2026-11-16 (ISO W47, legacy %W=46), last week's 2026-W46.success must NOT skip W47."""
+        mock_deals.return_value = ([
+            {"name": "Valid Deal", "slug": "valid-deal", "price": 49.0, "average_rating": 4.9, "review_count": 100}
+        ], {"complete": True, "requests": 1, "declared_total": 1})
+        mock_slack.return_value = {"status": "posted", "ts": "ts_w47", "error": None}
+
+        fake_now = datetime.datetime(2026, 11, 16, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        real_datetime = datetime.datetime
+
+        class FixedDateTime(datetime.datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return fake_now if tz else fake_now.replace(tzinfo=None)
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_assets = Path(tmpdir) / "assets.md"
+            fake_assets.write_text("# Assets\n", encoding="utf-8")
+            with mock.patch("appsumo_buy_advisor.CADENCE_ID", "TEST-CADENCE-COLLISION"):
+                state_dir = Path(__file__).resolve().parent.parent / ".run/cadence" / "TEST-CADENCE-COLLISION"
+                shutil.rmtree(state_dir, ignore_errors=True)
+                state_dir.mkdir(parents=True, exist_ok=True)
+                try:
+                    # Prior week's ISO marker (2026-W46) matches strftime("%Y-W%W") on 2026-11-16!
+                    (state_dir / "2026-W46.success").write_text("PASS 2026-11-09T09:07:49.473649\n", encoding="utf-8")
+                    with mock.patch("appsumo_buy_advisor.datetime.datetime", FixedDateTime):
+                        res = run_advisor(
+                            assets_file=fake_assets,
+                            notion_page_id="fake-page",
+                            limit=1,
+                            force=False,
+                            notify_slack=True,
+                        )
+                    self.assertNotEqual(res.get("status"), "skipped")
+                    self.assertTrue((state_dir / "2026-W47.success").exists())
+                finally:
+                    shutil.rmtree(state_dir, ignore_errors=True)
+                    _ = real_datetime
 
 
 if __name__ == "__main__":

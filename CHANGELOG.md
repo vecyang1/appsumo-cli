@@ -1,5 +1,23 @@
 # Changelog
 
+## [2026-11-16] - 2026-11-16
+
+### Fixed
+- Remove colliding `%Y-W%W` legacy fallback marker in `scripts/run_appsumo_buy_advisor.sh` and `scripts/appsumo_buy_advisor.py` that caused ISO week `N` to match week `N-1`'s `.success` marker in 2026.
+- Add `is_marker_valid_for_iso_week()` timestamp verification and regression unit tests in `scripts/test_appsumo_buy_advisor.py`.
+
+## [2026-11-13] - 2026-11-13
+
+### Features
+- Intercept wordpress post internal linking plugins due to buildfast stack mismatch (`ead63bc`)
+
+### Documentation
+- Document Slack executive digest delivery and failure gates in cadence card (`3a6c974`)
+
+### Maintenance
+- Auto-sanitize privacy files and local paths (`f929e84`)
+- Auto-sanitize privacy files and local paths (`bae9f4f`)
+
 ## [2026-11-10] - 2026-11-10
 
 ### Added & Hardened
