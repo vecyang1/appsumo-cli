@@ -133,6 +133,24 @@ Contract:
 - `codes_remaining` is reported only when `uses_codes` is true; `percent_claimed` only when
   it is not the `-1` sentinel. Neither may be rendered as `0` when unknown.
 
+### `deals watch {add,list,remove,run}`
+
+Tracks individual AppSumo product pages over time via public `GET /products/{slug}/`
+`__NEXT_DATA__` extraction and persists point-in-time snapshots in SQLite.
+
+Flags: `add` accepts positional slugs/URLs, `--import-csv` (repeatable), `--title`, `--note`,
+and `--notify`; `run` accepts `--limit`.
+
+Contract:
+
+- Public surface: never reads `APPSUMO_COOKIE` or `--cookie-file` and never attaches session
+  cookies to product requests.
+- HTTP `404`/`410` responses record `deal_status = "not_found"` and `in_stock = false` without
+  failing the batch.
+- Re-upserting a slug preserves existing non-empty `title`, `note`, and `source` values unless
+  explicitly replaced.
+- Nullable price and rating metrics remain `NULL` when absent rather than being coerced to `0`.
+
 ### `portfolio`
 
 Rolls up the account from the local database, or from the API with `--live`.

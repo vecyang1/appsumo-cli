@@ -3,11 +3,14 @@ package appsumo
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -27,6 +30,9 @@ func CleanProductSlug(raw string) string {
 		u, err := url.Parse(raw)
 		if err == nil {
 			path := strings.Trim(u.Path, "/")
+			if path == "" {
+				return ""
+			}
 			parts := strings.Split(path, "/")
 			for i, p := range parts {
 				if p == "products" && i+1 < len(parts) && parts[i+1] != "" {
@@ -180,6 +186,23 @@ type FullProductArchive struct {
 	Questions []Question        `json:"questions"`
 }
 
+// WatchedDealCheck captures a point-in-time status, stock, pricing, and
+// community activity snapshot for a tracked AppSumo product slug.
+type WatchedDealCheck struct {
+	Slug              string   `json:"slug"`
+	PublicName        string   `json:"public_name,omitempty"`
+	AppSumoURL        string   `json:"appsumo_url"`
+	HTTPStatus        int      `json:"http_status"`
+	DealStatus        string   `json:"deal_status"`
+	InStock           bool     `json:"in_stock"`
+	Price             *float64 `json:"price,omitempty"`
+	OriginalPrice     *float64 `json:"original_price,omitempty"`
+	ActivePlanCount   int      `json:"active_plan_count"`
+	ReviewCount       *int     `json:"review_count,omitempty"`
+	AverageRating     *float64 `json:"average_rating,omitempty"`
+	FounderPostsCount int      `json:"founder_posts_count"`
+}
+
 // FetchProductDeal fetches and extracts the full deal specification from the
 // public product landing page's __NEXT_DATA__ island.
 func (c *Client) FetchProductDeal(ctx context.Context, slug string) (*ProductDealDetail, error) {
@@ -192,7 +215,135 @@ func (c *Client) FetchProductDeal(ctx context.Context, slug string) (*ProductDea
 	if err != nil {
 		return nil, fmt.Errorf("fetch product page %s: %w", path, err)
 	}
+	return parseProductDealNextData(c.baseURL, path, cleanSlug, body)
+}
 
+// FetchProductDealWithStatus checks a single product landing page via the public
+// unauthenticated client and returns status, availability, pricing, and activity metrics.
+// HTTP 404/410 responses return a non-error WatchedDealCheck with DealStatus="not_found".
+func (c *Client) FetchProductDealWithStatus(ctx context.Context, slugOrURL string) (*WatchedDealCheck, error) {
+	cleanSlug := CleanProductSlug(slugOrURL)
+	if cleanSlug == "" {
+		return nil, fmt.Errorf("product slug or url is required")
+	}
+	path := fmt.Sprintf("/products/%s/", cleanSlug)
+	pageURL := c.baseURL + path
+
+	body, err := c.public().getHTML(ctx, path)
+	if err != nil {
+		var httpErr *HTTPStatusError
+		if errors.As(err, &httpErr) && (httpErr.StatusCode == http.StatusNotFound || httpErr.StatusCode == http.StatusGone) {
+			return &WatchedDealCheck{
+				Slug:       cleanSlug,
+				AppSumoURL: pageURL,
+				HTTPStatus: httpErr.StatusCode,
+				DealStatus: "not_found",
+				InStock:    false,
+			}, nil
+		}
+		return nil, fmt.Errorf("fetch product page %s: %w", path, err)
+	}
+
+	detail, err := parseProductDealNextData(c.baseURL, path, cleanSlug, body)
+	if err != nil {
+		return nil, err
+	}
+
+	activeCount := 0
+	for _, p := range detail.Plans {
+		if p.IsActive {
+			activeCount++
+		}
+	}
+
+	price, origPrice := selectPlanPricing(detail.Plans)
+	var reviewCount *int
+	var avgRating *float64
+	if detail.Ratings != nil {
+		if detail.Ratings.ReviewCount != nil {
+			rc := *detail.Ratings.ReviewCount
+			reviewCount = &rc
+		}
+		if s := strings.TrimSpace(detail.Ratings.AverageRating); s != "" {
+			if parsed, perr := strconv.ParseFloat(s, 64); perr == nil {
+				avgRating = &parsed
+			}
+		}
+	}
+
+	return &WatchedDealCheck{
+		Slug:              firstNonBlank(detail.Slug, cleanSlug),
+		PublicName:        detail.PublicName,
+		AppSumoURL:        firstNonBlank(detail.AppSumoURL, pageURL),
+		HTTPStatus:        http.StatusOK,
+		DealStatus:        firstNonBlank(detail.DealStatus, "unknown"),
+		InStock:           determineDealInStock(detail.DealStatus, detail.Plans, activeCount),
+		Price:             price,
+		OriginalPrice:     origPrice,
+		ActivePlanCount:   activeCount,
+		ReviewCount:       reviewCount,
+		AverageRating:     avgRating,
+		FounderPostsCount: len(detail.Founders.Posts),
+	}, nil
+}
+
+func determineDealInStock(dealStatus string, plans []DealPlan, activeCount int) bool {
+	s := strings.ToLower(strings.TrimSpace(dealStatus))
+	switch s {
+	case "ended", "expired", "closed", "inactive", "sold_out", "sold out", "not_found", "unavailable", "draft":
+		return false
+	case "public", "live", "active":
+		if len(plans) > 0 {
+			return activeCount > 0
+		}
+		return true
+	default:
+		return activeCount > 0
+	}
+}
+
+func selectPlanPricing(plans []DealPlan) (*float64, *float64) {
+	pickMin := func(candidates []DealPlan) (*float64, *float64) {
+		var bestPrice *float64
+		var bestOrig *float64
+		for _, p := range candidates {
+			val, err := strconv.ParseFloat(strings.TrimSpace(p.Price), 64)
+			if err != nil {
+				continue
+			}
+			if bestPrice == nil || val < *bestPrice {
+				v := val
+				bestPrice = &v
+				if origStr := strings.TrimSpace(p.OriginalPrice); origStr != "" {
+					if origVal, oerr := strconv.ParseFloat(origStr, 64); oerr == nil {
+						ov := origVal
+						bestOrig = &ov
+					} else {
+						bestOrig = nil
+					}
+				} else {
+					bestOrig = nil
+				}
+			}
+		}
+		return bestPrice, bestOrig
+	}
+
+	activePlans := make([]DealPlan, 0, len(plans))
+	for _, p := range plans {
+		if p.IsActive {
+			activePlans = append(activePlans, p)
+		}
+	}
+	if len(activePlans) > 0 {
+		if price, orig := pickMin(activePlans); price != nil {
+			return price, orig
+		}
+	}
+	return pickMin(plans)
+}
+
+func parseProductDealNextData(baseURL, path, cleanSlug string, body []byte) (*ProductDealDetail, error) {
 	match := nextDataPattern.FindSubmatch(body)
 	if match == nil {
 		return nil, fmt.Errorf("no __NEXT_DATA__ island on %s; the product page layout changed", path)
@@ -239,7 +390,7 @@ func (c *Client) FetchProductDeal(ctx context.Context, slug string) (*ProductDea
 
 	deal := payload.Props.PageProps.Deal
 	if deal.ID == 0 {
-		return nil, fmt.Errorf("no deal id for product %q; check the slug at %s%s", cleanSlug, c.baseURL, path)
+		return nil, fmt.Errorf("no deal id for product %q; check the slug at %s%s", cleanSlug, baseURL, path)
 	}
 
 	detail := &ProductDealDetail{
@@ -247,7 +398,7 @@ func (c *Client) FetchProductDeal(ctx context.Context, slug string) (*ProductDea
 		Slug:               firstNonBlank(deal.Slug, cleanSlug),
 		PublicName:         deal.PublicName,
 		ProductURL:         deal.ProductURL,
-		AppSumoURL:         c.baseURL + path,
+		AppSumoURL:         baseURL + path,
 		DealStatus:         deal.DealStatus,
 		RefundableDays:     deal.RefundableDays,
 		MoneyBackType:      deal.MoneyBackType,

@@ -163,6 +163,108 @@ func TestFetchProductDeal(t *testing.T) {
 	}
 }
 
+func TestFetchProductDealWithStatus(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/products/acumbamail/":
+			w.Header().Set("Content-Type", "text/html")
+			w.Write([]byte(`<!DOCTYPE html><html><script id="__NEXT_DATA__" type="application/json">{
+  "props": {"pageProps": {"deal": {
+    "id": 268496, "slug": "acumbamail", "public_name": "Acumbamail", "deal_status": "Public",
+    "plans": [
+      {"id": 1, "tier": 2, "price": "219.00", "original_price": "999.00", "is_active": true},
+      {"id": 2, "tier": 1, "price": "119.00", "original_price": "500.00", "is_active": true}
+    ],
+    "founders": {"posts": [{"id": 10}, {"id": 11}]},
+    "deal_review": {"review_count": 240, "average_rating": "4.65"}
+  }}}
+}</script></html>`))
+		case "/products/boostspace/":
+			w.Header().Set("Content-Type", "text/html")
+			// Mirrors real AppSumo ended pages: plans[].is_active remains true while deal_status is "Ended".
+			w.Write([]byte(`<!DOCTYPE html><html><script id="__NEXT_DATA__" type="application/json">{
+  "props": {"pageProps": {"deal": {
+    "id": 235474, "slug": "boostspace", "public_name": "Boost.space", "deal_status": "Ended",
+    "plans": [{"id": 1, "tier": 1, "price": "79.00", "original_price": "499.00", "is_active": true}],
+    "founders": {"posts": [{"id": 9}]},
+    "deal_review": {"review_count": 88, "average_rating": "4.90"}
+  }}}
+}</script></html>`))
+		case "/products/inactive-plans/":
+			w.Header().Set("Content-Type", "text/html")
+			w.Write([]byte(`<!DOCTYPE html><html><script id="__NEXT_DATA__" type="application/json">{
+  "props": {"pageProps": {"deal": {
+    "id": 999, "slug": "inactive-plans", "public_name": "Inactive Plans", "deal_status": "Public",
+    "plans": [{"id": 1, "tier": 1, "price": "49.00", "original_price": "199.00", "is_active": false}]
+  }}}
+}</script></html>`))
+		case "/products/removed-410/":
+			http.Error(w, "gone", http.StatusGone)
+		case "/products/server-err/":
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer server.Close()
+
+	client := NewClient(ClientOptions{
+		BaseURL:    server.URL,
+		HTTPClient: server.Client(),
+	})
+	ctx := context.Background()
+
+	live, err := client.FetchProductDealWithStatus(ctx, "https://appsumo.com/products/acumbamail/#overview")
+	if err != nil {
+		t.Fatalf("live check error: %v", err)
+	}
+	if !live.InStock || live.DealStatus != "Public" || live.HTTPStatus != 200 {
+		t.Fatalf("unexpected live status: %#v", live)
+	}
+	if live.Price == nil || *live.Price != 119.0 || live.OriginalPrice == nil || *live.OriginalPrice != 500.0 {
+		t.Fatalf("unexpected live pricing: %#v", live)
+	}
+	if live.ReviewCount == nil || *live.ReviewCount != 240 || live.AverageRating == nil || *live.AverageRating != 4.65 || live.FounderPostsCount != 2 {
+		t.Fatalf("unexpected live metrics: %#v", live)
+	}
+
+	ended, err := client.FetchProductDealWithStatus(ctx, "boostspace")
+	if err != nil {
+		t.Fatalf("ended check error: %v", err)
+	}
+	if ended.InStock || ended.DealStatus != "Ended" || ended.Price == nil || *ended.Price != 79.0 {
+		t.Fatalf("ended deal must stay out of stock even if plans[].is_active is true: %#v", ended)
+	}
+
+	inactive, err := client.FetchProductDealWithStatus(ctx, "inactive-plans")
+	if err != nil {
+		t.Fatalf("inactive plans check error: %v", err)
+	}
+	if inactive.InStock {
+		t.Fatalf("deal with all plans is_active=false must be out of stock: %#v", inactive)
+	}
+
+	missing, err := client.FetchProductDealWithStatus(ctx, "does-not-exist")
+	if err != nil {
+		t.Fatalf("404 check error: %v", err)
+	}
+	if missing.InStock || missing.DealStatus != "not_found" || missing.HTTPStatus != 404 {
+		t.Fatalf("unexpected 404 result: %#v", missing)
+	}
+
+	gone, err := client.FetchProductDealWithStatus(ctx, "removed-410")
+	if err != nil {
+		t.Fatalf("410 check error: %v", err)
+	}
+	if gone.InStock || gone.DealStatus != "not_found" || gone.HTTPStatus != 410 {
+		t.Fatalf("unexpected 410 result: %#v", gone)
+	}
+
+	if _, err := client.FetchProductDealWithStatus(ctx, "server-err"); err == nil {
+		t.Fatalf("expected error on HTTP 500")
+	}
+}
+
 func intPtr(i int) *int {
 	return &i
 }

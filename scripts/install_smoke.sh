@@ -60,6 +60,11 @@ commands=(
   "deals sync-notion"
   "deals sync"
   "deals diff"
+  "deals watch"
+  "deals watch add"
+  "deals watch list"
+  "deals watch remove"
+  "deals watch run"
   "reviews"
   "questions"
   "sync"
@@ -79,7 +84,7 @@ done
 # A packaging fault often first shows up on a failure path, as an unhandled
 # import/link error that reads like an application bug. Exercise the commands
 # whose required argument is missing; each must refuse, not crash and not succeed.
-needs_argument=("reviews" "questions" "search" "sql" "deals search")
+needs_argument=("reviews" "questions" "search" "sql" "deals search" "deals watch add" "deals watch remove")
 for command in "${needs_argument[@]}"; do
   set +e
   # shellcheck disable=SC2086

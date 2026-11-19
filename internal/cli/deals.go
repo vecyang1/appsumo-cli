@@ -50,6 +50,7 @@ func (rt *runtime) dealsCmd() *cobra.Command {
 	deals.AddCommand(rt.dealsSyncNotionCmd())
 	deals.AddCommand(rt.dealsSyncCmd())
 	deals.AddCommand(rt.dealsDiffCmd())
+	deals.AddCommand(rt.dealsWatchCmd())
 	return deals
 }
 

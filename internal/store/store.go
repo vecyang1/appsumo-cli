@@ -219,6 +219,7 @@ var schemas = []string{
 	)`,
 	dealsSchema,
 	threadsSchema,
+	watchSchema,
 }
 
 func (db *DB) init(ctx context.Context) error {

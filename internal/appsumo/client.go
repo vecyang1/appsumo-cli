@@ -131,6 +131,17 @@ func (c *Client) FetchProductsCSV(ctx context.Context) ([]byte, error) {
 
 // getHTML reads a rendered page body. Public product pages embed their data as
 // a __NEXT_DATA__ island, which is the only published source for a slug's deal id.
+// HTTPStatusError reports a non-2xx HTTP status from AppSumo.
+type HTTPStatusError struct {
+	Method     string
+	Path       string
+	StatusCode int
+}
+
+func (e *HTTPStatusError) Error() string {
+	return fmt.Sprintf("%s %s returned HTTP %d", e.Method, e.Path, e.StatusCode)
+}
+
 func (c *Client) getHTML(ctx context.Context, path string) ([]byte, error) {
 	var lastErr error
 	for attempt := 0; attempt < 3; attempt++ {
@@ -158,7 +169,7 @@ func (c *Client) getHTML(ctx context.Context, path string) ([]byte, error) {
 			continue
 		}
 		if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-			return nil, fmt.Errorf("GET %s returned HTTP %d", req.URL.Path, resp.StatusCode)
+			return nil, &HTTPStatusError{Method: http.MethodGet, Path: req.URL.Path, StatusCode: resp.StatusCode}
 		}
 		return body, nil
 	}

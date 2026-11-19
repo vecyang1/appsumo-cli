@@ -35,6 +35,10 @@ with no credentials configured and buyer credentials never reach a crawl.
 - `appsumo deals explain <product-slug>` (5-step capability-gap procurement verdict & tier matrix)
 - `appsumo deals sync`
 - `appsumo deals diff`
+- `appsumo deals watch add <slug-or-url>`
+- `appsumo deals watch list`
+- `appsumo deals watch remove <slug-or-url>`
+- `appsumo deals watch run`
 - `appsumo reviews <product-slug>`
 - `appsumo questions <product-slug>`
 - `appsumo scrape <product-slug-or-url>` (aggregate specifications, tiers, FAQs, reviews & questions into JSON and Markdown dossier)
@@ -101,6 +105,18 @@ Two behaviours worth knowing before you build on this:
   on every deal and is reported as unknown.
 
 See [docs/04_catalog_and_questions_discovery.md](docs/04_catalog_and_questions_discovery.md).
+
+## Product Watchlist
+
+Track individual AppSumo product pages for stock recovery, price moves, or removal without sending buyer cookies:
+
+```bash
+appsumo deals watch add flipbooklets https://appsumo.com/products/taku/ --notify
+appsumo deals watch add --import-csv <watchlist.csv>
+appsumo deals watch list
+appsumo deals watch run --json
+appsumo deals watch remove flipbooklets
+```
 
 ## Ideal Deals & Product Search
 

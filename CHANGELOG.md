@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026-11-19] - 2026-11-19
+
+### Added
+- **Product Watchlist Tracking (`appsumo deals watch`)**: Added `add`, `list`, `remove`, and `run` subcommands under `appsumo deals watch` backed by `watched_deals` and `watched_deal_snapshots` SQLite tables in `internal/store/watch.go`.
+- **Unauthenticated Page Status & Transition Detection**: Added `Client.FetchProductDealWithStatus` and `store.DetectWatchedDealChanges` to inspect individual product `__NEXT_DATA__` payloads without reading or sending session cookies, distinguish HTTP 404/410 (`not_found`), `Ended`, and active plans (`in_stock`), preserve non-empty titles/notes on upsert, and track stock/status/price transitions (`became_available`, `became_unavailable`, `not_found`, `status_changed`, `price_changed`).
+- **CSV Watchlist Importer**: Supported `--import-csv` (repeatable) in `appsumo deals watch add`, handling UTF-8 BOM, multi-line quoted cells, URL fragments, and `To go` / `notify_when_in_stock` boolean flags.
+
 ## [2026-11-16] - 2026-11-16
 
 ### Fixed
