@@ -291,3 +291,93 @@ func TestErrorsNameOnlyWhatTheirCallerShares(t *testing.T) {
 		t.Errorf("a rejected cookie was not diagnosed as expired: %v", err)
 	}
 }
+
+func TestFetchAllProductsWalksAllLifecycleFilters(t *testing.T) {
+	seenFilters := map[string]int{}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v2/account/products/" {
+			t.Fatalf("unexpected path: %s", r.URL.Path)
+		}
+		if r.Header.Get("Cookie") != "fixture-cookie-header" {
+			http.Error(w, "missing cookie", http.StatusUnauthorized)
+			return
+		}
+		f := r.URL.Query().Get("f")
+		seenFilters[f]++
+		switch f {
+		case "active":
+			writeJSON(t, w, map[string]any{
+				"products": map[string]any{
+					"count": 1, "next": nil, "previous": nil,
+					"results": []map[string]any{{
+						"id": 1, "uuid": "u-active", "name": "ActiveTool", "slug": "active-tool",
+						"status": "activated", "plan_name": "Tier 1", "purchase_date": "2026-01-10T00:00:00Z",
+						"is_refunded": false, "date_refunded": nil,
+					}},
+				},
+			})
+		case "outdated":
+			writeJSON(t, w, map[string]any{
+				"products": map[string]any{
+					"count": 1, "next": nil, "previous": nil,
+					"results": []map[string]any{{
+						"id": 2, "uuid": "u-outdated", "name": "OutdatedTool", "slug": "outdated-tool",
+						"status": "outdated", "plan_name": "Tier 1", "purchase_date": "2024-06-13T00:00:00Z",
+						"is_refunded": false, "date_refunded": nil,
+					}},
+				},
+			})
+		case "refunded":
+			writeJSON(t, w, map[string]any{
+				"products": map[string]any{
+					"count": 1, "next": nil, "previous": nil,
+					"results": []map[string]any{{
+						"id": 3, "uuid": "u-refunded", "name": "RefundedTool", "slug": "refunded-tool",
+						"status": "refunded", "plan_name": "License Tier 1",
+						"purchase_date": "2026-08-17T02:37:51Z",
+						"redeem_date":   "2026-10-16T02:37:51Z",
+						"is_refunded":   true,
+						"date_refunded": "2026-10-15T07:17:30-05:00",
+					}},
+				},
+			})
+		default:
+			t.Fatalf("unexpected filter query %q", f)
+		}
+	}))
+	defer server.Close()
+
+	client := appsumo.NewClient(appsumo.ClientOptions{
+		BaseURL:    server.URL,
+		Cookie:     "fixture-cookie-header",
+		HTTPClient: server.Client(),
+	})
+
+	products, total, err := client.FetchAllProducts(context.Background())
+	if err != nil {
+		t.Fatalf("FetchAllProducts returned error: %v", err)
+	}
+	if total != 3 || len(products) != 3 {
+		t.Fatalf("got total=%d len=%d, want 3/3", total, len(products))
+	}
+	for _, want := range []string{"active", "outdated", "refunded"} {
+		if seenFilters[want] == 0 {
+			t.Fatalf("expected filter %q to be queried; seen=%v", want, seenFilters)
+		}
+	}
+	if !products[2].IsRefundedProduct() || products[2].RefundDate() != "2026-10-15T07:17:30-05:00" {
+		t.Fatalf("refunded metadata lost: %#v", products[2])
+	}
+
+	refundedOnly, refTotal, err := client.FetchProductsByFilter(context.Background(), "refunded")
+	if err != nil {
+		t.Fatalf("FetchProductsByFilter(refunded) error: %v", err)
+	}
+	if refTotal != 1 || len(refundedOnly) != 1 || refundedOnly[0].Slug != "refunded-tool" {
+		t.Fatalf("unexpected refunded-only result: total=%d items=%#v", refTotal, refundedOnly)
+	}
+
+	if _, _, err := client.FetchProductsByFilter(context.Background(), "bogus"); err == nil {
+		t.Fatal("expected error for unsupported product filter")
+	}
+}

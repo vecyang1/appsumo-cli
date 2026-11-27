@@ -46,11 +46,15 @@ Checks whether a cookie source exists and whether `GET /api/sessions/current/` r
 
 ### `products list`
 
-Fetches live AppSumo products, follows pagination, and prints a table or JSON.
+Fetches live AppSumo products across all lifecycle buckets (`active`, `outdated`, `refunded`) by default (`--filter all`), follows pagination, deduplicates by UUID, and prints a table (with `refunded_on=<timestamp>` when refunded) or JSON.
+
+Flags: `--filter <all|active|not-redeemed|outdated|refunded>`, `--status <status>`.
 
 ### `products search <query>`
 
-Searches live products by name, slug, plan, status, and support email.
+Searches live products across all lifecycle buckets by name, slug, status, plan, support email, and refund date.
+
+Flags: `--filter <all|active|not-redeemed|outdated|refunded>`, `--status <status>`.
 
 ### `products export`
 
@@ -59,20 +63,31 @@ Exports live products as JSON or AppSumo CSV.
 Defaults:
 
 - `--format json`
+- `--filter all`
 
 Sensitive keys and CSV columns must be replaced with `[REDACTED]`.
 
 ### `sync`
 
-Fetches all products and stores them in a local SQLite database.
+Fetches all buyer products across `active`, `outdated`, and `refunded` buckets by default (`--filter all`), stores them in SQLite (including `is_refunded` and `date_refunded` columns), and records sync metadata (`last_synced_at`, `synced_count`, `declared_total`, `filters`, `includes_refunded`) in `sync_meta`.
 
 ### `search <query>`
 
-Searches synced products in SQLite.
+Searches synced buyer products in SQLite across all statuses including `refunded` and `outdated` (optional `--status <status>` narrows the match).
+
+Contract:
+
+- Evaluates buyer cache freshness against `sync_meta` (or infers from `max(products.updated_at)` on legacy databases without `sync_meta`).
+- Emits explicit warnings on stderr and in JSON `warnings` whenever the local cache is unsynced, older than `--stale-after` (default `24h`, overrideable via `APPSUMO_STALE_AFTER`), or missing refunded/outdated products.
+- JSON output returns `{query, source, count, absence_status, cache, warnings, products}`, distinguishing `confirmed_absent` (fresh full cache) from `unverified_unsynced`, `unverified_stale_cache`, and `unverified_incomplete_cache`.
 
 ### `sql <select-query>`
 
-Runs read-only `SELECT` queries against the local SQLite database. Non-`SELECT` SQL is rejected before execution.
+Runs read-only `SELECT` queries against the local SQLite database. Non-`SELECT` SQL is rejected before execution. Queries referencing `products` emit buyer-cache staleness/completeness warnings on stderr while preserving clean stdout for `--json`.
+
+### `status`
+
+Reports local SQLite path, cookie configuration presence (without printing credentials), product counts by status, and buyer cache freshness/staleness warnings (`appsumo status --json` or alias `appsumo doctor`).
 
 ### `reviews <product-slug>`
 
@@ -160,7 +175,11 @@ Contract:
 - Redemption is derived from `redeem_date`, never from `is_redeemed`. That flag reads
   `false` on every product of a live account, including redeemed ones.
 - Products that cannot be redeemed — expired, refunded, or an AppSumo membership
-  subscription — must not appear on the awaiting-redemption list.
+  subscription — must not appear on the awaiting-redemption list. Refunded products are
+  classified as `not_redeemable` even when `redeem_date` carries the original redemption
+  deadline, and are counted in `summary.refunded` with `summary.newest_refund`.
+- Local `portfolio` reads evaluate buyer cache freshness and emit staleness/incomplete-cache
+  warnings on stderr and in JSON `summary.warnings` alongside a top-level `cache` block.
 - A disagreement between `is_redeemed` and `redeem_date`, in either direction, must be
   reported on stderr and in the JSON `warnings` array. Healthy input emits nothing.
 
@@ -178,6 +197,7 @@ generated client that attaches credentials to unauthenticated surfaces.
 - `APPSUMO_BASE_URL`: override base URL for tests and local smoke servers.
 - `APPSUMO_COOKIE`: full Cookie header.
 - `APPSUMO_DB_PATH`: local SQLite database path.
+- `APPSUMO_STALE_AFTER`: local buyer cache staleness warning threshold (default `24h`).
 
 ## Current Verification Snapshot
 

@@ -53,9 +53,12 @@ type PortfolioSummary struct {
 	ActiveLicenses int `json:"active_licenses"`
 	Transferable   int `json:"transferable"`
 	Refundable     int `json:"refundable"`
+	Refunded       int `json:"refunded"`
+	Outdated       int `json:"outdated"`
 
 	OldestPurchase string `json:"oldest_purchase"`
 	NewestPurchase string `json:"newest_purchase"`
+	NewestRefund   string `json:"newest_refund,omitempty"`
 
 	// AwaitingRedemption lists the products that actually need the buyer to do
 	// something. It is deliberately derived, not read from is_redeemed.
@@ -76,10 +79,15 @@ type PortfolioItem struct {
 
 // Redemption classifies one product.
 //
-// A redeem_date is proof of redemption. Absent it, an expired or inactive
-// product is past the point of being redeemable, and a subscription plan was
-// never redeemable in the first place — neither belongs on an action list.
+// Refunded products are always NotRedeemable even when AppSumo populates
+// redeem_date with the original 60-day redemption deadline. Otherwise a
+// redeem_date is treated as proof of redemption; absent it, an expired product
+// is past the point of being redeemable, and a subscription plan was never
+// redeemable in the first place — neither belongs on an action list.
 func (p Product) Redemption() RedemptionState {
+	if p.IsRefundedProduct() {
+		return NotRedeemable
+	}
 	if strings.TrimSpace(stringOf(p.RedeemDate)) != "" {
 		return Redeemed
 	}
@@ -113,11 +121,17 @@ func Summarise(products []Product) PortfolioSummary {
 	flaggedWithoutDate := 0
 	unreadable := map[string]int{}
 	for _, product := range products {
-		status := strings.TrimSpace(product.Status)
-		if status == "" {
-			status = "unknown"
-		}
+		status := product.EffectiveStatus()
 		summary.ByStatus[status]++
+		if product.IsRefundedProduct() {
+			summary.Refunded++
+			if refundDate := product.RefundDate(); refundDate != "" && refundDate > summary.NewestRefund {
+				summary.NewestRefund = refundDate
+			}
+		}
+		if strings.EqualFold(status, "outdated") {
+			summary.Outdated++
+		}
 
 		state := product.Redemption()
 		summary.ByRedemption[string(state)]++

@@ -24,11 +24,14 @@ func (rt *runtime) portfolioCmd() *cobra.Command {
 			"Reads the local database by default; --live re-reads the account API.",
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, args []string) error {
-			products, source, err := rt.portfolioProducts(cmd, live)
+			products, source, fresh, freshWarnings, err := rt.portfolioProducts(cmd, live)
 			if err != nil {
 				return err
 			}
 			summary := appsumo.Summarise(products)
+			if len(freshWarnings) > 0 {
+				summary.Warnings = append(freshWarnings, summary.Warnings...)
+			}
 
 			for _, warning := range summary.Warnings {
 				if _, err := fmt.Fprintf(cmd.ErrOrStderr(), "warning: %s\n", warning); err != nil {
@@ -36,33 +39,47 @@ func (rt *runtime) portfolioCmd() *cobra.Command {
 				}
 			}
 			if rt.asJSON {
-				return writeRedactedJSON(cmd.OutOrStdout(), map[string]any{
-					"source": source, "summary": summary,
-				})
+				payload := map[string]any{
+					"source":  source,
+					"summary": summary,
+				}
+				if fresh != nil {
+					payload["cache"] = fresh
+				}
+				return writeRedactedJSON(cmd.OutOrStdout(), payload)
 			}
-			return writePortfolioText(cmd.OutOrStdout(), source, summary)
+			return writePortfolioText(cmd.OutOrStdout(), source, fresh, summary)
 		},
 	}
 	cmd.Flags().BoolVar(&live, "live", false, "Read the account API instead of the local database")
 	return cmd
 }
 
-func (rt *runtime) portfolioProducts(cmd *cobra.Command, live bool) ([]appsumo.Product, string, error) {
+func (rt *runtime) portfolioProducts(cmd *cobra.Command, live bool) ([]appsumo.Product, string, *CacheFreshness, []string, error) {
 	if live {
 		products, _, err := rt.fetchProducts(cmd.Context())
-		return products, "live", err
+		return products, "live", nil, nil, err
+	}
+	staleAfter, err := rt.staleAfter()
+	if err != nil {
+		return nil, "", nil, nil, err
 	}
 	db, err := rt.openStore(cmd.Context())
 	if err != nil {
-		return nil, "", err
+		return nil, "", nil, nil, err
 	}
 	defer db.Close()
+	meta, err := db.ProductsSyncMeta(cmd.Context())
+	if err != nil {
+		return nil, "", nil, nil, err
+	}
+	fresh, freshWarnings := evaluateProductsFreshness(meta, rt.now(), staleAfter)
 	// An empty query matches every row; SearchProducts is the existing read path.
 	products, err := db.SearchProducts(cmd.Context(), "")
-	return products, "local", err
+	return products, "local", &fresh, freshWarnings, err
 }
 
-func writePortfolioText(out io.Writer, source string, summary appsumo.PortfolioSummary) error {
+func writePortfolioText(out io.Writer, source string, fresh *CacheFreshness, summary appsumo.PortfolioSummary) error {
 	if _, err := fmt.Fprintf(out, "%d products (%s)\n\n", summary.Products, source); err != nil {
 		return err
 	}
@@ -78,8 +95,22 @@ func writePortfolioText(out io.Writer, source string, summary appsumo.PortfolioS
 	if _, err := fmt.Fprintf(out, "%-14s %d of %d still refundable\n", "refund window", summary.Refundable, summary.Products); err != nil {
 		return err
 	}
+	if summary.NewestRefund != "" {
+		if _, err := fmt.Fprintf(out, "%-14s %d refunded (latest %s)\n", "refunded", summary.Refunded, truncate(summary.NewestRefund, 10)); err != nil {
+			return err
+		}
+	} else {
+		if _, err := fmt.Fprintf(out, "%-14s %d refunded\n", "refunded", summary.Refunded); err != nil {
+			return err
+		}
+	}
 	if summary.OldestPurchase != "" {
 		if _, err := fmt.Fprintf(out, "%-14s %s to %s\n", "purchases", truncate(summary.OldestPurchase, 10), truncate(summary.NewestPurchase, 10)); err != nil {
+			return err
+		}
+	}
+	if fresh != nil {
+		if err := writeCacheLine(out, *fresh); err != nil {
 			return err
 		}
 	}

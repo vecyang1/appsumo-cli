@@ -70,6 +70,7 @@ commands=(
   "sync"
   "search"
   "sql"
+  "status"
 )
 graded=0
 for command in "${commands[@]}"; do

@@ -1,5 +1,20 @@
 # Changelog
 
+## [2026-11-27] - 2026-11-27
+
+### Fixed
+- **Full-Lifecycle Buyer Sync (`f=active,outdated,refunded`)**: Fixed `FetchAllProducts` / `appsumo sync` / `appsumo products` silently omitting `refunded` and `outdated` products because AppSumo's `/api/v2/account/products/` defaults to `f=active` when `f` is omitted. All three disjoint lifecycle buckets are now walked and deduplicated by UUID by default (`--filter all`), preserving `is_refunded` and `date_refunded`.
+- **Refunded Redemption Classification**: Refunded products are now classified as `not_redeemable` even when `redeem_date` carries the original 60-day redemption deadline, preventing false redemption counts and drift warnings.
+
+### Added
+- **Local Buyer Cache Freshness / Staleness Gate**: Added SQLite `sync_meta` persistence (`last_synced_at`, `filters`, `includes_refunded`) with legacy-DB inference fallback, `--stale-after` / `APPSUMO_STALE_AFTER` (default `24h`), explicit staleness and incomplete-cache warnings on `search`, `portfolio`, `sql` (when querying `products`), and the new `appsumo status` (`doctor`) command, plus structured `absence_status` (`confirmed_absent` vs `unverified_stale_cache` / `unverified_incomplete_cache` / `unverified_unsynced`) in `search --json`.
+- **Refund Visibility**: Added `is_refunded` and `date_refunded` SQLite columns, `refunded_on=<timestamp>` in text product listings, `--filter` / `--status` flags, and `refunded` / `outdated` / `newest_refund` fields in `appsumo portfolio`.
+
+## [2026-11-25] - 2026-11-25
+
+### Maintenance
+- Auto-sanitize privacy files and local paths (`1b4a0a1`)
+
 ## [2026-11-19] - 2026-11-19
 
 ### Added

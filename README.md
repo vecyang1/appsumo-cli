@@ -46,10 +46,20 @@ with no credentials configured and buyer credentials never reach a crawl.
 **Local database**
 
 - `appsumo search <query>`
+- `appsumo search <query> --status refunded`
 - `appsumo search <query> --deals`
 - `appsumo sql <select-query>`
+- `appsumo status`
 
 CSV and JSON exports always redact license/code fields.
+
+## Full-Lifecycle Sync & Freshness Gate
+
+AppSumo's `/api/v2/account/products/` endpoint defaults to `f=active` and silently omits `outdated` and `refunded` products (even `f=all` falls back to `active`).
+
+- `appsumo sync`, `appsumo products list`, `appsumo products search <query>`, and `appsumo portfolio --live` walk all three disjoint lifecycle buckets (`active`, `outdated`, `refunded`) by default (`--filter all`) and deduplicate by product UUID, so refunded products and their `date_refunded` timestamps are never silently dropped. Pass `--filter active|not-redeemed|outdated|refunded` to narrow a live call.
+- `appsumo sync` records sync metadata (`last_synced_at`, `filters`, `includes_refunded`) in SQLite `sync_meta` and persists `is_refunded` and `date_refunded` columns alongside `raw_json`.
+- Local buyer queries (`appsumo search <query>`, `appsumo portfolio`, `appsumo status`, and `appsumo sql` against `products`) enforce a freshness gate (default `--stale-after 24h`, overrideable via `APPSUMO_STALE_AFTER`). When the local buyer cache is unsynced, stale, or missing refunded/outdated products, warnings are emitted on stderr and in JSON `warnings`/`cache`, and empty searches distinguish `confirmed_absent` from `unverified_stale_cache`, `unverified_incomplete_cache`, and `unverified_unsynced`.
 
 ## Account Portfolio
 

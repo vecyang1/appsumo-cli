@@ -33,27 +33,104 @@ func (db *DB) Close() error {
 	return db.db.Close()
 }
 
+// SyncMeta records when a local table was last synced from AppSumo and which
+// filter scope was captured.
+type SyncMeta struct {
+	Key              string    `json:"key"`
+	LastSyncedAt     time.Time `json:"last_synced_at"`
+	SyncedCount      int       `json:"synced_count"`
+	DeclaredTotal    int       `json:"declared_total"`
+	Filters          string    `json:"filters"`
+	IncludesRefunded bool      `json:"includes_refunded"`
+	Inferred         bool      `json:"inferred,omitempty"`
+}
+
 func (db *DB) UpsertProducts(ctx context.Context, products []appsumo.Product) error {
 	tx, err := db.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
-	// An explicit flag rather than inspecting the captured `err`: the final
-	// `return tx.Commit()` never assigns to `err`, so a failed commit would leave
-	// the deferred check reading the loop's last nil. database/sql happens to
-	// release the connection anyway, but the sibling writers in deals.go and
-	// threads.go use this pattern and relying on that is not worth the asymmetry.
 	committed := false
 	defer func() {
 		if !committed {
 			_ = tx.Rollback()
 		}
 	}()
+	if err := upsertProductsTx(ctx, tx, products, time.Now().UTC()); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
 
+// SaveProductSync atomically upserts buyer products and persists sync freshness
+// metadata so local queries can detect stale or partial caches.
+func (db *DB) SaveProductSync(ctx context.Context, products []appsumo.Product, meta SyncMeta) error {
+	if meta.Key == "" {
+		meta.Key = "products"
+	}
+	if meta.LastSyncedAt.IsZero() {
+		meta.LastSyncedAt = time.Now().UTC()
+	}
+	tx, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := upsertProductsTx(ctx, tx, products, meta.LastSyncedAt); err != nil {
+		return err
+	}
+	if err := writeSyncMetaTx(ctx, tx, meta); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+// RecordSyncMeta writes or updates a sync_meta row directly.
+func (db *DB) RecordSyncMeta(ctx context.Context, meta SyncMeta) error {
+	if meta.Key == "" {
+		meta.Key = "products"
+	}
+	if meta.LastSyncedAt.IsZero() {
+		meta.LastSyncedAt = time.Now().UTC()
+	}
+	tx, err := db.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	committed := false
+	defer func() {
+		if !committed {
+			_ = tx.Rollback()
+		}
+	}()
+	if err := writeSyncMetaTx(ctx, tx, meta); err != nil {
+		return err
+	}
+	if err = tx.Commit(); err != nil {
+		return err
+	}
+	committed = true
+	return nil
+}
+
+func upsertProductsTx(ctx context.Context, tx *sql.Tx, products []appsumo.Product, syncedAt time.Time) error {
 	stmt, err := tx.PrepareContext(ctx, `insert into products (
 		id, uuid, invoice_uuid, name, slug, status, plan_name, support_email,
-		purchase_date, redeem_date, raw_json, updated_at
-	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+		purchase_date, redeem_date, is_refunded, date_refunded, raw_json, updated_at
+	) values (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 	on conflict(uuid) do update set
 		id=excluded.id,
 		invoice_uuid=excluded.invoice_uuid,
@@ -64,6 +141,8 @@ func (db *DB) UpsertProducts(ctx context.Context, products []appsumo.Product) er
 		support_email=excluded.support_email,
 		purchase_date=excluded.purchase_date,
 		redeem_date=excluded.redeem_date,
+		is_refunded=excluded.is_refunded,
+		date_refunded=excluded.date_refunded,
 		raw_json=excluded.raw_json,
 		updated_at=excluded.updated_at`)
 	if err != nil {
@@ -71,12 +150,15 @@ func (db *DB) UpsertProducts(ctx context.Context, products []appsumo.Product) er
 	}
 	defer stmt.Close()
 
-	updatedAt := time.Now().UTC().Format(time.RFC3339)
+	updatedAt := syncedAt.UTC().Format(time.RFC3339)
 	for _, product := range products {
 		raw, marshalErr := json.Marshal(product)
 		if marshalErr != nil {
-			err = marshalErr
-			return err
+			return marshalErr
+		}
+		isRefundedInt := 0
+		if product.IsRefundedProduct() {
+			isRefundedInt = 1
 		}
 		if _, err = stmt.ExecContext(ctx,
 			fmt.Sprint(product.ID),
@@ -84,22 +166,121 @@ func (db *DB) UpsertProducts(ctx context.Context, products []appsumo.Product) er
 			product.InvoiceUUID,
 			product.Name,
 			product.Slug,
-			product.Status,
+			product.EffectiveStatus(),
 			product.PlanName,
 			product.SupportEmail,
 			product.PurchaseDate,
 			stringValue(product.RedeemDate),
+			isRefundedInt,
+			product.RefundDate(),
 			string(raw),
 			updatedAt,
 		); err != nil {
 			return err
 		}
 	}
-	if err = tx.Commit(); err != nil {
-		return err
-	}
-	committed = true
 	return nil
+}
+
+func writeSyncMetaTx(ctx context.Context, tx *sql.Tx, meta SyncMeta) error {
+	includesRefundedInt := 0
+	if meta.IncludesRefunded {
+		includesRefundedInt = 1
+	}
+	_, err := tx.ExecContext(ctx, `insert into sync_meta (
+		key, last_synced_at, synced_count, declared_total, filters, includes_refunded
+	) values (?, ?, ?, ?, ?, ?)
+	on conflict(key) do update set
+		last_synced_at=excluded.last_synced_at,
+		synced_count=excluded.synced_count,
+		declared_total=excluded.declared_total,
+		filters=excluded.filters,
+		includes_refunded=excluded.includes_refunded`,
+		meta.Key,
+		meta.LastSyncedAt.UTC().Format(time.RFC3339),
+		meta.SyncedCount,
+		meta.DeclaredTotal,
+		meta.Filters,
+		includesRefundedInt,
+	)
+	return err
+}
+
+// ProductsSyncMeta returns sync metadata for the local buyer products table.
+// When an existing database predates sync_meta, it infers last_synced_at from
+// max(products.updated_at) and marks includes_refunded=false unless refunded
+// rows are already present.
+func (db *DB) ProductsSyncMeta(ctx context.Context) (*SyncMeta, error) {
+	var (
+		meta        SyncMeta
+		rawSyncedAt string
+		incRef      int
+	)
+	err := db.db.QueryRowContext(ctx, `select key, last_synced_at, synced_count, declared_total, filters, includes_refunded
+		from sync_meta where key = 'products'`).Scan(
+		&meta.Key, &rawSyncedAt, &meta.SyncedCount, &meta.DeclaredTotal, &meta.Filters, &incRef,
+	)
+	if err == nil {
+		parsed, parseErr := time.Parse(time.RFC3339, rawSyncedAt)
+		if parseErr != nil {
+			return nil, fmt.Errorf("parse sync_meta.last_synced_at %q: %w", rawSyncedAt, parseErr)
+		}
+		meta.LastSyncedAt = parsed.UTC()
+		meta.IncludesRefunded = incRef != 0
+		return &meta, nil
+	}
+	if err != sql.ErrNoRows {
+		return nil, err
+	}
+
+	// Legacy database fallback: infer freshness from products.updated_at.
+	var (
+		count    int
+		maxUpd   string
+		refCount int
+	)
+	if err := db.db.QueryRowContext(ctx, `select count(*), coalesce(max(updated_at), ''),
+		coalesce(sum(case when lower(status) = 'refunded' or is_refunded = 1 then 1 else 0 end), 0)
+		from products`).Scan(&count, &maxUpd, &refCount); err != nil {
+		return nil, err
+	}
+	if count == 0 {
+		return nil, nil
+	}
+	parsed, parseErr := time.Parse(time.RFC3339, maxUpd)
+	if parseErr != nil {
+		return nil, nil
+	}
+	return &SyncMeta{
+		Key:              "products",
+		LastSyncedAt:     parsed.UTC(),
+		SyncedCount:      count,
+		DeclaredTotal:    count,
+		Filters:          "active (legacy)",
+		IncludesRefunded: refCount > 0,
+		Inferred:         true,
+	}, nil
+}
+
+// ProductStatusCounts returns counts per status and total products in SQLite.
+func (db *DB) ProductStatusCounts(ctx context.Context) (map[string]int, int, error) {
+	rows, err := db.db.QueryContext(ctx, `select coalesce(nullif(trim(status), ''), 'unknown'), count(*) from products group by 1`)
+	if err != nil {
+		return nil, 0, err
+	}
+	defer rows.Close()
+	counts := map[string]int{}
+	total := 0
+	for rows.Next() {
+		var status string
+		var cnt int
+		if err := rows.Scan(&status, &cnt); err != nil {
+			return nil, 0, err
+		}
+		counts[status] = cnt
+		total += cnt
+	}
+	return counts, total, rows.Err()
 }
 
 func stringValue(value any) string {
@@ -110,14 +291,38 @@ func stringValue(value any) string {
 }
 
 func (db *DB) SearchProducts(ctx context.Context, query string) ([]appsumo.Product, error) {
+	return db.SearchProductsFiltered(ctx, query, "")
+}
+
+// SearchProductsFiltered searches all synced buyer products (including refunded
+// and outdated rows by default) and optionally narrows by exact status.
+func (db *DB) SearchProductsFiltered(ctx context.Context, query, status string) ([]appsumo.Product, error) {
 	like := "%" + strings.ToLower(strings.TrimSpace(query)) + "%"
-	rows, err := db.db.QueryContext(ctx, `select raw_json from products
-		where lower(name) like ?
-		   or lower(slug) like ?
-		   or lower(status) like ?
-		   or lower(plan_name) like ?
-		   or lower(support_email) like ?
-		order by name`, like, like, like, like, like)
+	statusNorm := strings.ToLower(strings.TrimSpace(status))
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if statusNorm != "" && statusNorm != "all" {
+		rows, err = db.db.QueryContext(ctx, `select raw_json from products
+			where lower(status) = ?
+			  and (lower(name) like ?
+			   or lower(slug) like ?
+			   or lower(status) like ?
+			   or lower(plan_name) like ?
+			   or lower(support_email) like ?
+			   or lower(date_refunded) like ?)
+			order by name`, statusNorm, like, like, like, like, like, like)
+	} else {
+		rows, err = db.db.QueryContext(ctx, `select raw_json from products
+			where lower(name) like ?
+			   or lower(slug) like ?
+			   or lower(status) like ?
+			   or lower(plan_name) like ?
+			   or lower(support_email) like ?
+			   or lower(date_refunded) like ?
+			order by name`, like, like, like, like, like, like)
+	}
 	if err != nil {
 		return nil, err
 	}
@@ -214,8 +419,18 @@ var schemas = []string{
 		support_email text,
 		purchase_date text,
 		redeem_date text,
+		is_refunded integer not null default 0,
+		date_refunded text not null default '',
 		raw_json text not null,
 		updated_at text not null
+	)`,
+	`create table if not exists sync_meta (
+		key text primary key,
+		last_synced_at text not null,
+		synced_count integer not null default 0,
+		declared_total integer not null default 0,
+		filters text not null default '',
+		includes_refunded integer not null default 0
 	)`,
 	dealsSchema,
 	threadsSchema,
@@ -228,6 +443,9 @@ func (db *DB) init(ctx context.Context) error {
 			return fmt.Errorf("apply schema %d: %w", index, err)
 		}
 	}
+	// Migrate existing products table to add refund columns if they do not exist.
+	_, _ = db.db.ExecContext(ctx, "alter table products add column is_refunded integer not null default 0")
+	_, _ = db.db.ExecContext(ctx, "alter table products add column date_refunded text not null default ''")
 	// Migrate existing deals table to add new columns if they do not exist
 	for _, col := range []string{"card_description", "value_prop", "best_for", "alternative_to", "integrations", "subcategory"} {
 		_, _ = db.db.ExecContext(ctx, fmt.Sprintf("alter table deals add column %s text", col))

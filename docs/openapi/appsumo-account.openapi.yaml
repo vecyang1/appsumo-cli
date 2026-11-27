@@ -150,6 +150,19 @@ paths:
           schema:
             type: integer
             default: 1
+        - name: f
+          in: query
+          required: false
+          description: Lifecycle filter bucket (omitting f defaults to active and excludes outdated and refunded)
+          schema:
+            type: string
+            enum: [active, not-redeemed, outdated, refunded]
+        - name: q
+          in: query
+          required: false
+          description: Keyword search across all buyer lifecycle states including refunded
+          schema:
+            type: string
       responses:
         "200":
           description: Products page

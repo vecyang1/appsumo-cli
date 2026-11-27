@@ -80,37 +80,129 @@ func (c *Client) AuthStatus(ctx context.Context) (*AuthStatus, error) {
 }
 
 func (c *Client) FetchProductsPage(ctx context.Context, page int) (*ProductsPage, error) {
+	return c.FetchProductsPageWithFilter(ctx, page, "")
+}
+
+func (c *Client) FetchProductsPageWithFilter(ctx context.Context, page int, filter string) (*ProductsPage, error) {
 	if page < 1 {
 		page = 1
 	}
+	query := map[string]string{"page": fmt.Sprintf("%d", page)}
+	trimmedFilter := strings.ToLower(strings.TrimSpace(filter))
+	if trimmedFilter != "" && trimmedFilter != ProductFilterAll {
+		query["f"] = trimmedFilter
+	}
 	var envelope ProductsEnvelope
-	if err := c.getJSON(ctx, "/api/v2/account/products/", map[string]string{"page": fmt.Sprintf("%d", page)}, &envelope); err != nil {
+	if err := c.getJSON(ctx, "/api/v2/account/products/", query, &envelope); err != nil {
 		return nil, c.withAccountAuthHint(err)
 	}
 	return &envelope.Products, nil
 }
 
+// FetchAllProducts collects every buyer product across all lifecycle filter
+// buckets (active, outdated, refunded) and deduplicates by product UUID.
+//
+// Measured live 2026-11-27: omitting `f` (or sending `f=all`) returns only the
+// `active` bucket and silently excludes `outdated` and `refunded` products. If
+// a server ignores `f` (for example a single-bucket test fixture or a future
+// unified endpoint), subsequent buckets yield zero new UUIDs on page 1 and stop
+// without inflating the declared total.
 func (c *Client) FetchAllProducts(ctx context.Context) ([]Product, int, error) {
 	var all []Product
+	seen := make(map[string]struct{})
 	total := 0
-	for pageNum := 1; pageNum <= 200; pageNum++ {
-		page, err := c.FetchProductsPage(ctx, pageNum)
+
+	for bucketIndex, filter := range FullAccountProductFilters {
+		bucketItems, bucketCount, ignoredFilter, err := c.fetchFilterBucket(ctx, filter, seen, bucketIndex > 0)
 		if err != nil {
 			return nil, 0, err
 		}
-		if pageNum == 1 {
-			total = page.Count
+		if ignoredFilter {
+			continue
 		}
-		all = append(all, page.Results...)
-		if page.Next == nil || strings.TrimSpace(*page.Next) == "" {
-			return all, total, nil
+		all = append(all, bucketItems...)
+		if len(bucketItems) > 0 || bucketCount == 0 {
+			// When a bucket overlaps partially with previously seen rows, use
+			// the count of newly discovered unique items rather than inflating
+			// the declared total with duplicates.
+			if bucketIndex == 0 || bucketCount == len(bucketItems) {
+				total += bucketCount
+			} else {
+				total += len(bucketItems)
+			}
 		}
 	}
-	return nil, 0, fmt.Errorf("pagination exceeded safety cap")
+	return all, total, nil
+}
+
+// FetchProductsByFilter fetches either all lifecycle buckets ("all" or "") or
+// one specific AppSumo account filter ("active", "not-redeemed", "outdated",
+// "refunded").
+func (c *Client) FetchProductsByFilter(ctx context.Context, filter string) ([]Product, int, error) {
+	normalized, err := ValidateProductFilter(filter)
+	if err != nil {
+		return nil, 0, err
+	}
+	if normalized == ProductFilterAll {
+		return c.FetchAllProducts(ctx)
+	}
+	seen := make(map[string]struct{})
+	items, count, _, err := c.fetchFilterBucket(ctx, normalized, seen, false)
+	if err != nil {
+		return nil, 0, err
+	}
+	return items, count, nil
+}
+
+func (c *Client) fetchFilterBucket(ctx context.Context, filter string, seen map[string]struct{}, stopIfPageOneAllSeen bool) ([]Product, int, bool, error) {
+	var bucket []Product
+	declaredTotal := 0
+
+	for pageNum := 1; pageNum <= 200; pageNum++ {
+		page, err := c.FetchProductsPageWithFilter(ctx, pageNum, filter)
+		if err != nil {
+			return nil, 0, false, err
+		}
+		if pageNum == 1 {
+			declaredTotal = page.Count
+		}
+		added := 0
+		for _, item := range page.Results {
+			key := item.DedupKey()
+			if _, exists := seen[key]; exists {
+				continue
+			}
+			seen[key] = struct{}{}
+			bucket = append(bucket, item)
+			added++
+		}
+		if pageNum == 1 && stopIfPageOneAllSeen && len(page.Results) > 0 && added == 0 {
+			return nil, 0, true, nil
+		}
+		if page.Next == nil || strings.TrimSpace(*page.Next) == "" {
+			return bucket, declaredTotal, false, nil
+		}
+		if len(page.Results) == 0 || added == 0 {
+			return bucket, declaredTotal, false, nil
+		}
+	}
+	return nil, 0, false, fmt.Errorf("pagination exceeded safety cap for filter %q", filter)
 }
 
 func (c *Client) FetchProductsCSV(ctx context.Context) ([]byte, error) {
-	req, err := c.newRequest(ctx, http.MethodGet, "/api/v2/account/products/download/", nil)
+	return c.FetchProductsCSVWithFilter(ctx, "")
+}
+
+func (c *Client) FetchProductsCSVWithFilter(ctx context.Context, filter string) ([]byte, error) {
+	normalized, err := ValidateProductFilter(filter)
+	if err != nil {
+		return nil, err
+	}
+	var query map[string]string
+	if normalized != ProductFilterAll {
+		query = map[string]string{"f": normalized}
+	}
+	req, err := c.newRequest(ctx, http.MethodGet, "/api/v2/account/products/download/", query)
 	if err != nil {
 		return nil, err
 	}

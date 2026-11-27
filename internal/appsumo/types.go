@@ -1,5 +1,42 @@
 package appsumo
 
+import (
+	"fmt"
+	"strings"
+)
+
+const (
+	ProductFilterAll         = "all"
+	ProductFilterActive      = "active"
+	ProductFilterNotRedeemed = "not-redeemed"
+	ProductFilterOutdated    = "outdated"
+	ProductFilterRefunded    = "refunded"
+)
+
+// FullAccountProductFilters lists the disjoint AppSumo account product filter
+// buckets whose union covers every buyer lifecycle state. AppSumo's
+// /api/v2/account/products/ endpoint defaults to f=active (and ignores f=all),
+// silently omitting outdated and refunded rows unless queried explicitly.
+var FullAccountProductFilters = []string{
+	ProductFilterActive,
+	ProductFilterOutdated,
+	ProductFilterRefunded,
+}
+
+// ValidateProductFilter normalizes and validates a buyer product filter name.
+func ValidateProductFilter(filter string) (string, error) {
+	normalized := strings.ToLower(strings.TrimSpace(filter))
+	if normalized == "" || normalized == ProductFilterAll {
+		return ProductFilterAll, nil
+	}
+	switch normalized {
+	case ProductFilterActive, ProductFilterNotRedeemed, ProductFilterOutdated, ProductFilterRefunded:
+		return normalized, nil
+	default:
+		return "", fmt.Errorf("unsupported product filter %q (valid: all, active, not-redeemed, outdated, refunded)", filter)
+	}
+}
+
 type Product struct {
 	ID                        any    `json:"id"`
 	UUID                      string `json:"uuid"`
@@ -33,6 +70,43 @@ type Product struct {
 	SupportEmail              string `json:"support_email"`
 	TransferDate              any    `json:"transfer_date"`
 	AddonDeals                any    `json:"addon_deals"`
+}
+
+// RefundDate returns the trimmed refund timestamp string if present.
+func (p Product) RefundDate() string {
+	return strings.TrimSpace(stringOf(p.DateRefunded))
+}
+
+// IsRefundedProduct reports whether the product is refunded based on status,
+// is_refunded flag, or a populated date_refunded field.
+func (p Product) IsRefundedProduct() bool {
+	if strings.EqualFold(strings.TrimSpace(p.Status), "refunded") {
+		return true
+	}
+	if boolOf(p.IsRefunded) {
+		return true
+	}
+	return p.RefundDate() != ""
+}
+
+// EffectiveStatus returns a normalized lifecycle status string.
+func (p Product) EffectiveStatus() string {
+	if p.IsRefundedProduct() {
+		return "refunded"
+	}
+	status := strings.TrimSpace(p.Status)
+	if status == "" {
+		return "unknown"
+	}
+	return status
+}
+
+// DedupKey uniquely identifies a buyer product row across filter buckets.
+func (p Product) DedupKey() string {
+	if u := strings.TrimSpace(p.UUID); u != "" {
+		return "uuid:" + u
+	}
+	return fmt.Sprintf("id:%v|slug:%s|date:%s|name:%s", p.ID, strings.TrimSpace(p.Slug), strings.TrimSpace(p.PurchaseDate), strings.TrimSpace(p.Name))
 }
 
 type ProductsEnvelope struct {

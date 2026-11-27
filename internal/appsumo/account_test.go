@@ -182,3 +182,48 @@ func TestSummariseTreatsAStatedFalseAsReadable(t *testing.T) {
 		t.Fatalf("stated falses were reported as unreadable: %v", summary.Warnings)
 	}
 }
+
+func TestSummariseCountsRefundedAndOutdatedWithoutFalseRedemptionDrift(t *testing.T) {
+	summary := appsumo.Summarise([]appsumo.Product{
+		{
+			Name: "RefundedApp", Slug: "refunded-app", Status: "refunded", PlanName: "License Tier 1",
+			PurchaseDate: "2026-08-17T02:37:51Z", RedeemDate: "2026-10-16T02:37:51Z",
+			IsRedeemed: 0, IsRefunded: true, DateRefunded: "2026-10-15T07:17:30-05:00",
+			HasActiveLicense: false, CanTransferLicense: false, IsRefundable: false,
+		},
+		{
+			Name: "OlderRefund", Slug: "older-refund", Status: "refunded", PlanName: "Tier 1",
+			PurchaseDate: "2025-10-03T16:42:32Z", RedeemDate: "2025-12-02T16:42:32Z",
+			IsRedeemed: 0, IsRefunded: true, DateRefunded: "2025-11-15T21:18:47-06:00",
+			HasActiveLicense: false, CanTransferLicense: false, IsRefundable: false,
+		},
+		{
+			Name: "OutdatedApp", Slug: "outdated-app", Status: "outdated", PlanName: "Tier 1",
+			PurchaseDate: "2024-06-13T16:31:32Z", RedeemDate: "2024-08-12T16:31:32Z",
+			IsRedeemed: true, IsRefunded: false,
+			HasActiveLicense: false, CanTransferLicense: false, IsRefundable: false,
+		},
+	})
+
+	if summary.Refunded != 2 {
+		t.Fatalf("refunded = %d, want 2", summary.Refunded)
+	}
+	if summary.Outdated != 1 {
+		t.Fatalf("outdated = %d, want 1", summary.Outdated)
+	}
+	if summary.ByStatus["refunded"] != 2 || summary.ByStatus["outdated"] != 1 {
+		t.Fatalf("unexpected by_status: %#v", summary.ByStatus)
+	}
+	if summary.NewestRefund != "2026-10-15T07:17:30-05:00" {
+		t.Fatalf("newest_refund = %q, want 2026-10-15T07:17:30-05:00", summary.NewestRefund)
+	}
+	if summary.ByRedemption[string(appsumo.NotRedeemable)] != 2 {
+		t.Fatalf("refunded products should be not_redeemable even when redeem_date is set: %#v", summary.ByRedemption)
+	}
+	if len(summary.AwaitingRedemption) != 0 {
+		t.Fatalf("refunded products must not reach awaiting_redemption: %#v", summary.AwaitingRedemption)
+	}
+	if len(summary.Warnings) != 0 {
+		t.Fatalf("refunded rows triggered unexpected warnings: %v", summary.Warnings)
+	}
+}

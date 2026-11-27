@@ -10,10 +10,22 @@ AppSumo buyer-account data is exposed through private, session-cookie-backed web
 
 All endpoints below require the user's logged-in AppSumo browser session:
 
-- `GET /api/v2/account/products/?page=1`
-- `GET /api/v2/account/products/download/?`
+- `GET /api/v2/account/products/?page=1&f=active` (default when `f` is omitted or unrecognized)
+- `GET /api/v2/account/products/?page=1&f=not-redeemed` (subset of `active`)
+- `GET /api/v2/account/products/?page=1&f=outdated` (disjoint from `active`)
+- `GET /api/v2/account/products/?page=1&f=refunded` (disjoint from `active`; carries `is_refunded=true` and `date_refunded`)
+- `GET /api/v2/account/products/?page=1&q=<query>` (server-side keyword search across all lifecycle states, including refunded)
+- `GET /api/v2/account/products/download/?` (also accepts `f` and `q`)
 - `GET /api/sessions/current/`
 - `GET /api/sumopulse/notifications/unread-count/`
+
+### Lifecycle Filter Discovery (2026-11-27)
+
+Measured live against the logged-in buyer session and confirmed against AppSumo's `/account/products` frontend bundle:
+
+- Omitting `f` (or passing `f=all`, `status=all`, `status=refunded`, or `include_refunded=true`) silently falls back to `f=active` and omits both `outdated` and `refunded` items.
+- The three disjoint buckets `f=active`, `f=outdated`, and `f=refunded` union cleanly with zero overlap to cover the complete buyer product history.
+- Refunded items carry `status: "refunded"`, `is_refunded: true`, and `date_refunded` (ISO-8601 timestamp), and still populate `redeem_date` with the original redemption deadline — so refunded rows must be classified as `not_redeemable` rather than `redeemed`.
 
 The products endpoint returns:
 
