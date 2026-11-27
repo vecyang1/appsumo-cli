@@ -103,4 +103,41 @@ for command in "${needs_argument[@]}"; do
   graded=$((graded + 1))
 done
 
+# Buyer cache freshness gate: an unsynced throwaway DB must never report a silent
+# empty search result as confirmed absent; both JSON contract and stderr warning
+# must fire on the installed binary outside the source tree.
+search_stdout="$elsewhere/search.out"
+search_stderr="$elsewhere/search.err"
+if ! "$binary" search poppy --json >"$search_stdout" 2>"$search_stderr"; then
+  echo "FAIL: 'appsumo search poppy --json' exited non-zero on unsynced DB" >&2
+  cat "$search_stderr" >&2
+  exit 1
+fi
+if ! grep -q '"absence_status": "unverified_unsynced"' "$search_stdout" || ! grep -q '"synced": false' "$search_stdout"; then
+  echo "FAIL: 'appsumo search poppy --json' did not report unverified_unsynced freshness gate" >&2
+  cat "$search_stdout" >&2
+  exit 1
+fi
+if ! grep -q '^warning:' "$search_stderr"; then
+  echo "FAIL: 'appsumo search poppy --json' emitted no stderr staleness warning on unsynced DB" >&2
+  cat "$search_stderr" >&2
+  exit 1
+fi
+graded=$((graded + 1))
+
+status_stdout="$elsewhere/status.out"
+status_stderr="$elsewhere/status.err"
+if ! "$binary" status --json >"$status_stdout" 2>"$status_stderr"; then
+  echo "FAIL: 'appsumo status --json' exited non-zero on unsynced DB" >&2
+  cat "$status_stderr" >&2
+  exit 1
+fi
+if ! grep -q '"stale": true' "$status_stdout" || ! grep -q '^warning:' "$status_stderr"; then
+  echo "FAIL: 'appsumo status --json' did not flag unsynced DB as stale with warning" >&2
+  cat "$status_stdout" >&2
+  cat "$status_stderr" >&2
+  exit 1
+fi
+graded=$((graded + 1))
+
 echo "==> install smoke passed (graded $graded checks across ${#commands[@]} commands)"
