@@ -1,5 +1,10 @@
 # Changelog
 
+## [2026-12-04] - 2026-12-04
+
+### Maintenance
+- Enforce buyer cache freshness gate on installed binary in CI (`9e58757`)
+
 ## [2026-11-27] - 2026-11-27
 
 ### Fixed
