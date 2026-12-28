@@ -1,0 +1,8 @@
+{
+  "schema_version": "appsumo.ai.ledger.v1",
+  "owner": "CAD-20261007-appsumo-weekly-buy-advisor",
+  "source_command": "python3 scripts/appsumo_buy_advisor.py --export-ai-pool --json",
+  "zone1_policy": "read_only_preserve",
+  "last_export": null,
+  "entries": []
+}
