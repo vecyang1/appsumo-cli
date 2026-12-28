@@ -487,7 +487,7 @@ def load_evaluated_skip_decisions(purchases_md: Path = DEFAULT_PURCHASES_MD) -> 
     content = purchases_md.read_text(encoding="utf-8")
     decisions: Dict[str, Dict[str, str]] = {}
     heading_re = re.compile(
-        r"^###\s+([^\n]+?)\s*\([^)]*appsumo\.com/products/([a-z0-9-]+)[^)]*\)\s*[—–-]+\s*\*\*\s*((?:REFUND\s*/\s*)?SKIP(?:\s*\([^)]*\))?)\s*\*\*",
+        r"^###\s+([^\n]+?)\s*\([^)]*appsumo\.com/products/([a-z0-9-]+)[^)]*\)\s*[—–-]+\s*\*\*\s*((?:REFUND\s*/\s*)?SKIP(?:\s*\([^)]*\))?|REFUND(?:\s*\([^)]*\))?)\s*\*\*",
         re.MULTILINE | re.IGNORECASE,
     )
     for name_raw, slug_raw, verdict_raw in heading_re.findall(content):
@@ -558,7 +558,13 @@ def load_latest_complete_snapshot(db_path: Path = DEFAULT_APPSUMO_DB) -> Tuple[L
             expected_count = int(conn.execute(
                 "SELECT COUNT(*) FROM deal_snapshots WHERE snapshot_at = ?", (snapshot_at,)
             ).fetchone()[0] or 0)
-        complete = snapshot_count > 0 and (expected_count == 0 or expected_count == snapshot_count)
+        has_snapshot_manifest = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deal_snapshots'"
+        ).fetchone())
+        complete = snapshot_count > 0 and (
+            (has_snapshot_manifest and expected_count > 0 and expected_count == snapshot_count)
+            or (not has_snapshot_manifest)
+        )
         deals = [dict(row) for row in rows]
         conn.commit()
         return deals, {
@@ -594,8 +600,8 @@ def load_purchased_asset_facts(db_path: Path = DEFAULT_APPSUMO_DB) -> Dict[str, 
             "slugs": {str(row[1]).strip().lower() for row in rows if row[1]},
             "names": {str(row[0]).strip().lower() for row in rows if row[0]},
         }
-    except sqlite3.Error:
-        return {"slugs": set(), "names": set()}
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"buyer ownership facts unavailable: {exc}") from exc
     finally:
         conn.close()
 
@@ -616,9 +622,21 @@ def export_ai_pool(
     human_zone_available = bool(directives.get("has_human_zone") or directives.get("raw_directives_found"))
     blacklist = [str(item).strip() for item in (directives.get("blacklist") or []) if str(item).strip()]
     evaluated_skips = load_evaluated_skip_decisions(purchases_md)
-    purchased = load_purchased_asset_facts(db_path)
-    candidates: List[Dict[str, Any]] = []
     counts = {"snapshot_rows": len(deals), "non_software": 0, "purchased": 0, "evaluated_skip_refund": 0, "zone1_blacklist": 0}
+    try:
+        purchased = load_purchased_asset_facts(db_path)
+    except RuntimeError as exc:
+        return {
+            "schema_version": "appsumo.ai_pool.v1",
+            "status": "blocked_purchase_facts_unavailable",
+            "snapshot": snapshot,
+            "zone1_human_instruction": "买家已购事实不可验证，候选池已安全留空。",
+            "zone1": {"status": "available" if human_zone_available else "unavailable", "blacklist": blacklist},
+            "filters": counts,
+            "candidates": [],
+            "blocked_reason": str(exc),
+        }
+    candidates: List[Dict[str, Any]] = []
 
     if not snapshot.get("complete"):
         return {

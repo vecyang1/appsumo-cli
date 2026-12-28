@@ -1497,6 +1497,42 @@ class TestAIPoolHandoff(unittest.TestCase):
             self.assertEqual(result["filters"]["non_software"], 1)
             self.assertEqual([item["slug"] for item in result["candidates"]], ["new-low-comments"])
 
+    def test_standalone_refund_archive_is_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            purchases = Path(tmp) / "appsumo_purchases.md"
+            purchases.write_text(
+                "### New Low Comments (`appsumo.com/products/new-low-comments/`) — **REFUND**\n",
+                encoding="utf-8",
+            )
+            result = export_ai_pool(db, purchases, {"has_human_zone": True, "blacklist": []})
+            self.assertNotIn("new-low-comments", [item["slug"] for item in result["candidates"]])
+            self.assertEqual(result["filters"]["evaluated_skip_refund"], 1)
+
+    def test_empty_snapshot_manifest_blocks_export(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            conn = sqlite3.connect(db)
+            conn.execute("DELETE FROM deal_snapshots")
+            conn.commit()
+            conn.close()
+            result = export_ai_pool(db, Path(tmp) / "missing-purchases.md", {"has_human_zone": True, "blacklist": []})
+            self.assertEqual(result["status"], "blocked_incomplete_snapshot")
+            self.assertEqual(result["candidates"], [])
+
+    def test_missing_purchase_table_blocks_export(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            conn = sqlite3.connect(db)
+            conn.execute("DROP TABLE products")
+            conn.commit()
+            conn.close()
+            result = export_ai_pool(db, Path(tmp) / "missing-purchases.md", {"has_human_zone": True, "blacklist": []})
+            self.assertEqual(result["status"], "blocked_purchase_facts_unavailable")
+            self.assertEqual(result["candidates"], [])
+
     @mock.patch("appsumo_buy_advisor.notify_slack_summary")
     def test_export_never_calls_slack(self, mock_slack):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1521,6 +1557,8 @@ class TestAIPoolHandoff(unittest.TestCase):
         self.assertIn("--export-ai-pool --json", shell)
         self.assertIn("--legacy-slack", shell)
         self.assertIn('if [ "$LEGACY_SLACK" = "false" ]', shell)
+        self.assertIn("AI Pool export blocked; no success claim", shell)
+        self.assertIn("exit 2", shell)
 
 if __name__ == "__main__":
     unittest.main()

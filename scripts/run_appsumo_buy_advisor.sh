@@ -21,9 +21,20 @@ for arg in "$@"; do
 done
 
 if [ "$LEGACY_SLACK" = "false" ]; then
-  python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" --export-ai-pool --json "${FORWARD_ARGS[@]}"
-  echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export completed (Slack disabled) ==="
-  exit 0
+  EXPORT_OUTPUT="$(mktemp "${TMPDIR:-/tmp}/appsumo-ai-pool.XXXXXX")"
+  trap 'rm -f "$EXPORT_OUTPUT"' EXIT
+  if ! python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" --export-ai-pool --json "${FORWARD_ARGS[@]}" > "$EXPORT_OUTPUT"; then
+    cat "$EXPORT_OUTPUT"
+    echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export failed ===" >&2
+    exit 1
+  fi
+  cat "$EXPORT_OUTPUT"
+  if grep -q '"status":"ready"' "$EXPORT_OUTPUT"; then
+    echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export completed (Slack disabled) ==="
+    exit 0
+  fi
+  echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export blocked; no success claim ===" >&2
+  exit 2
 fi
 
 # Auto-detect local proxy port for robust overseas network traversal and DNS fallback

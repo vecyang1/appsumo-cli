@@ -4,35 +4,35 @@
 
 | Field | Value |
 |---|---|
-| Status | `active` |
-| Activation Status | `active` |
-| Activation Mode | `agent_self_schedule` |
+| Status | `paused` |
+| Activation Status | `migrated_to_orca` |
+| Activation Mode | `orca_automation_runs_in_new` |
 | Created | `2026-10-07` |
-| Updated | `2026-11-10` |
+| Updated | `2026-12-28` |
 | Created By | `Vec + Antigravity Agent` |
 | Planned By | `Vec + Antigravity Agent` |
 | Project Ref | `Weekly AppSumo deal scanning and recommendation engine cross-referenced with 67+ purchased SaaS assets and local developer skills; co-maintains cloud Notion hub (reads human wishlist/blacklist/new assets without erasing notes); strictly filters duplicate wheels across full live catalog (461+ deals); recommends nothing if no capability gaps exist; syncs to Notion` |
 | Execution Root | `{A_CODING_ROOT}/26.05.23-appsumo-cli` |
 | Root Alias | `A_CODING_ROOT` |
 | Runtime Project Label | `appsumo-weekly-buy-advisor` |
-| Primary Runtime | `antigravity` |
-| Runtime Systems | `Antigravity sidecar appsumo-weekly-buy-advisor; scripts/run_appsumo_buy_advisor.sh; scripts/appsumo_buy_advisor.py; appsumo CLI; Memory Center` |
-| Runtime Locator | `Antigravity → Scheduled Tasks → AppSumo Weekly Buy Advisor` (`appsumo-weekly-buy-advisor`) |
+| Primary Runtime | `orca` |
+| Runtime Systems | `Orca Wheel & Social Radar automation 76c9f550-3035-42de-8c54-563138f21c08; scripts/run_appsumo_buy_advisor.sh; scripts/appsumo_buy_advisor.py; appsumo CLI; Memory Center` |
+| Runtime Locator | `Orca Wheel & Social Radar automation 76c9f550-3035-42de-8c54-563138f21c08 → runs in new → Wheel & Social Radar Chat` |
 | Canonical Path | `config/sidecars/appsumo-weekly-buy-advisor/sidecar.json` |
 | Schedule Frequency | `weekly` |
-| Schedule Expression | `0 9 * * 1` (09:00 Asia/Bangkok weekly Monday) |
-| Timezone | `Asia/Bangkok` |
+| Schedule Expression | `15 9 * * 1` (09:15 Asia/Shanghai weekly Monday) |
+| Timezone | `Asia/Shanghai` |
 | Preferred Window | `morning_review` |
 | Credit Policy | `prefer_midnight_5h_cap` |
 | Catch Up Policy | `catch_up_when_awake` |
 | Retry Policy | `retry_3_times` |
 | Retry Interval Minutes | `30` |
 | Max Catch Up Age Hours | `48` |
-| Execution Mode | `incremental` |
+| Execution Mode | `runs_in_new` |
 | State Owner | `project_local` |
 | Checkpoint Path | `.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/state.json` |
 | Success Marker Pattern | `.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/YYYY-WW.success` |
-| Output Owner | `Notion Cloud Hub 3f2e1b43-2393-815a-97e2-e06c9efcbfdc; Slack #headquarters (C091GLVKLJU); local SQLite deals snapshot; .run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/receipts/YYYY-MM-DD.md` |
+| Output Owner | `Wheel & Social Radar Chat; Notion Zone 2/3 3f2e1b43-2393-815a-97e2-e06c9efcbfdc; local SQLite deals snapshot; .run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/receipts/YYYY-MM-DD.md` |
 | Configuration Owner | `this card; scripts/appsumo_buy_advisor.py` |
 | Receipt Pattern | `.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/receipts/YYYY-MM-DD.md` |
 | Evidence / Dedupe Rule | `Aggressive weekly scan of full AppSumo deal catalog matching 67+ owned assets from appsumo_purchased_assets.md and project-capabilities.md; co-maintains cloud Notion hub by reading Zone 1 Human Directives (wishlist/blacklist/new assets) and non-destructively updating Zone 2 Latest Verdict & Zone 3 Archive; strictly eliminates duplicate wheels and commodities; recommends nothing if no gap exists` |
@@ -48,14 +48,15 @@
 | Network Required | `true` |
 | Manual Paste Required | `false` |
 | Manual Paste Payload | `not_required_sidecar_active` |
-| Source Refs | `config/sidecars/appsumo-weekly-buy-advisor/sidecar.json; scripts/appsumo_buy_advisor.py` |
-| Review Judgment | `Active weekly AppSumo purchase advisor: prevents impulse buying and redundant SaaS accumulation by cross-checking all candidate lifetime deals against Vec's 66+ existing tools and skills across full catalog (338+ deals). Zero recommendation when no gaps exist; high-signal recommendation when genuine gaps appear.` |
+| Source Refs | `skills/appsumo-ai-advisor/SKILL.md; memory/appsumo-ai-ledger.json; scripts/appsumo_buy_advisor.py; Orca automation 76c9f550-3035-42de-8c54-563138f21c08` |
+| Review Judgment | `Paused legacy Paseo/Antigravity cadence after migration to Orca Wheel & Social Radar. New automation 76c9f550-3035-42de-8c54-563138f21c08 runs in new every Monday 09:15 Asia/Shanghai and posts to Wheel & Social Radar Chat.` |
+| Migration Note | `Old Paseo af05c75 paused; claim lease retired.` |
 
 #### Prompt
 
 ```text
 AppSumo 每周资产对账与采购顾问 / AppSumo Weekly Buy Advisor & Asset Deduplication
-Antigravity project label: appsumo-weekly-buy-advisor
+Legacy Antigravity label: appsumo-weekly-buy-advisor (paused; migrated to Orca)
 Working directory: .
 Cadence card: CAD-20261007-appsumo-weekly-buy-advisor
 
@@ -75,8 +76,9 @@ Before doing work:
    - 解析用户填写的【关注意向清单 (Wishlist)】（对符合品类与场景赋予 +50.0 分加权）、【黑名单禁令 (Blacklist)】（绝对拦截不买品类）与【新购资产录入 (Newly Acquired)】（作为已购资产参与防重），将其作为本周运行最高优先级输入。
 
 3. 执行核心对账与采购决策流水线：
-   - 运行资产感知推荐引擎：
+   - 运行默认 AI Pool 客观导出（默认不发 Slack）：
      bash scripts/run_appsumo_buy_advisor.sh
+   - 只有显式 `--legacy-slack` 才启用旧关键词/评分流水线与 Slack 路径。
    - 核心防重与空白能力对账策略：
      - 资产比对：读取 `05 - Memory Center/tools/appsumo_purchased_assets.md` 中的 67+ 款已购 SaaS 资产底册及云端新录入资产。
      - 轮子去重：对齐 Zapier/Make（已有 Albato+n8n）、Trustpilot（已有 TrustMate）、OptinMonster（已有 Taku）、Buffer（已有 Zernio）、ThriveCart（已有 Zylvie）等竞品标的，坚决拦截重复轮子。
@@ -89,13 +91,13 @@ Before doing work:
    - 刷新更新【本周全量资产对账与推荐巡检】板块，并原子更新任务状态为 Done。
    - 生成带日期的 Markdown 决策凭据至 `.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/receipts/YYYY-MM-DD.md`。
    - 更新持久化游标 `.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/state.json`。
-   - 自动向 Slack `#headquarters` (`C091GLVKLJU`) 推送高管决策摘要卡片（同周重复触发支持 `chat.update` 幂等收敛，若推送失败强制扣留标记并抛出 `DeliveryError`）。
+   - 默认不向 Slack 推送。只有显式 `--legacy-slack` 才走旧通知路径。
    - 写入本周原子成功标记：`.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/$(date -u +%G-W%V).success`。
 
 5. 极简中文汇报与消息主动触达：
    - 无采购需求：输出 3 行以内结论（“已对账全量 540+ Deals，全部与既有轮子功能重叠，本周建议 0 采购”）。
    - 发现真实空白机会：列出推荐产品、价格、核心功能、为何既有资产无法覆盖、预期商业价值与购买链接。
-   - 主动推送到位：Slack 卡片承载核心决策摘要与 Notion 协同跳板，避免无感知静默执行。支持 `--redeliver` 离线补发与 `--no-slack` 静默测试。
+   - 默认输出客观 JSON 并保护人类注意力。旧通知路径仅在 `--legacy-slack` 下可用。
 
 闭环自愈与演进要求：
 - CI/CD 巡检：运行 `gh run list --limit 3` 检查远程 GitHub Actions 构建状态；若最新 run 失败，执行 `gh run view --log-failed` 定位原因并就地修复推送，确保远端流水线持续绿灯。
