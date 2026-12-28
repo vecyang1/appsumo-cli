@@ -78,12 +78,8 @@ Before doing work:
 3. 执行核心对账与采购决策流水线：
    - 运行默认 AI Pool 客观导出（默认不发 Slack）：
      bash scripts/run_appsumo_buy_advisor.sh
-   - 只有显式 `--legacy-slack` 才启用旧关键词/评分流水线与 Slack 路径。
-   - 核心防重与空白能力对账策略：
-     - 资产比对：读取 `05 - Memory Center/tools/appsumo_purchased_assets.md` 中的 67+ 款已购 SaaS 资产底册及云端新录入资产。
-     - 轮子去重：对齐 Zapier/Make（已有 Albato+n8n）、Trustpilot（已有 TrustMate）、OptinMonster（已有 Taku）、Buffer（已有 Zernio）、ThriveCart（已有 Zylvie）等竞品标的，坚决拦截重复轮子。
-     - 质量门禁：过滤低杠杆 Canva 模板包、电子书、商业课程及开发机已有原生替代品。
-     - 采购准则：若本周无真正填补空白能力的优质软件，坚决不推销任何 Deal（输出 0 推荐结论，保护注意力与资金）。
+   - 默认 AI Pool 只执行四类客观事实过滤：非软件分类、未退款买家资产、2nd Brain `appsumo_purchases.md` 中的 SKIP/REFUND 评估、Zone 1 黑名单。低评论新品保留，不运行 Rules 2–7 关键词、评论数、评分或竞品门禁。
+   - 旧资产底册比对、轮子去重、质量门禁、Wishlist 加权及“无空白则 0 推荐”属于显式 `--legacy-slack` 路径，不是默认导出契约。
 
 4. 云端人机协同非破坏性更新与留痕 (Bi-directional Sync & Archive)：
    - 严格保护【人工采购意向与协同反馈区】，绝不抹除用户手工编辑的内容。
