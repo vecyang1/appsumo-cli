@@ -224,6 +224,7 @@ COMPETITOR_TO_OWNED_ASSET = {
     "wisprflow": "Letterly + 本地语音转录与 AI 流水线",
     "lovable": "Antigravity + Claude DevFleet (原生 AI 智能体工程集群)",
     "replit": "Antigravity + 本地 A-coding 研发工作区",
+    "poppy ai": "本地 poppy-mcp 技能 (已接入 Poppy AI 视觉白板生态) + NewType / NotebookLM 智能体流水线",
     # CRM & Sales Pipeline
     "hubspot": "FluentCRM + Clodura.AI (已拥有企业级邮件 CRM 与 B2B 客户管理底座)",
     "pipedrive": "FluentCRM + Clodura.AI",
@@ -294,6 +295,8 @@ SATURATED_SUBCATEGORIES = {
     "Email Marketing": "SendFox + Encharge",
     "chatbots-ai-agents": "CX Genie + Zernio (已拥有 AI 客服聊天机器人与多渠道通信底座)",
     "Chatbots": "CX Genie + Zernio",
+    "ai-agents": "CX Genie + Zernio (已拥有 AI 客服聊天机器人与多渠道通信底座)",
+    "AI Agents": "CX Genie + Zernio",
     "seo-analytics": "Squirrly SEO + Cromojo (已拥有 AI SEO 终身版与自动收录) + 本地 ai-seo 技能",
     "content-marketing": "本地 NewType / Luogen + Claude / Gemini 智能体创作中枢",
     "AI Writing & Copywriting": "本地 NewType / Luogen + Claude / Gemini 智能体创作中枢",
@@ -301,6 +304,59 @@ SATURATED_SUBCATEGORIES = {
     "ecommerce": "Zylvie + WooCommerce / ShopEngine Plus (已拥有独立结账与全套商城构建器)",
     "Influencer & UGC": "EezyCollab (已拥有激活终身资产: 红人发现与合作管理)",
 }
+
+
+def classification_slug(value: Any) -> str:
+    """Slug form shared by catalog labels and taxonomy keys.
+
+    "Chatbots & AI Agents" (catalog/SQLite) and "chatbots-ai-agents" (site taxonomy)
+    must resolve to the same key, otherwise the full scan and `explain` disagree.
+    """
+    return re.sub(r"[^a-z0-9]+", "-", str(value or "").lower()).strip("-")
+
+
+def classification_keys(value: Any) -> List[str]:
+    """Ordered, de-duplicated lookup candidates: original, lowercase, slug."""
+    raw = str(value or "").strip()
+    if not raw:
+        return []
+    keys: List[str] = []
+    for key in (raw, raw.lower(), classification_slug(raw)):
+        if key and key not in keys:
+            keys.append(key)
+    return keys
+
+
+def lookup_classification(value: Any, table: Dict[str, Any]) -> Optional[Tuple[str, Any]]:
+    """Finds `value` in a classification-keyed table by original, lowercase or slug form.
+
+    Exact keys win over normalized ones, so a table holding both "crm" and "CRM"
+    keeps returning the entry the caller literally named. Returns (matched_key, entry).
+    """
+    candidates = classification_keys(value)
+    if not candidates:
+        return None
+    for key in candidates:
+        if key in table:
+            return key, table[key]
+    by_lower: Dict[str, str] = {}
+    by_slug: Dict[str, str] = {}
+    for table_key in table:
+        by_lower.setdefault(str(table_key).lower(), table_key)
+        by_slug.setdefault(classification_slug(table_key), table_key)
+    for key in candidates:
+        table_key = by_lower.get(key) or by_slug.get(key)
+        if table_key is not None:
+            return table_key, table[table_key]
+    return None
+
+
+def classification_matches_any(value: Any, labels: Any) -> bool:
+    """True when `value` names any of `labels` under the same normalization as lookup_classification."""
+    slug = classification_slug(value)
+    if not slug:
+        return False
+    return any(classification_slug(label) == slug for label in (labels or []))
 
 # Low-value or non-software junk indicators
 NON_SOFTWARE_PATTERNS = [
@@ -409,15 +465,41 @@ class AssetKnowledgeBase:
 
 
 
+def load_evaluated_skip_decisions(purchases_md: Path = DEFAULT_PURCHASES_MD) -> Dict[str, Dict[str, str]]:
+    """Loads explicit evaluated SKIP / REFUND decisions from 2nd Brain appsumo_purchases.md."""
+    if not purchases_md or not purchases_md.exists():
+        return {}
+    content = purchases_md.read_text(encoding="utf-8")
+    decisions: Dict[str, Dict[str, str]] = {}
+    heading_re = re.compile(
+        r"^###\s+([^\n]+?)\s*\([^)]*appsumo\.com/products/([a-z0-9-]+)[^)]*\)\s*[—–-]+\s*\*\*\s*((?:REFUND\s*/\s*)?SKIP(?:\s*\([^)]*\))?)\s*\*\*",
+        re.MULTILINE | re.IGNORECASE,
+    )
+    for name_raw, slug_raw, verdict_raw in heading_re.findall(content):
+        slug = slug_raw.strip().lower()
+        decisions[slug] = {
+            "name": name_raw.strip(),
+            "slug": slug,
+            "verdict": verdict_raw.strip(),
+        }
+    return decisions
+
+
 class DealAuditor:
     """Evaluates AppSumo deals against owned assets and capability needs."""
 
-    def __init__(self, kb: AssetKnowledgeBase, user_directives: Optional[Dict[str, Any]] = None):
+    def __init__(
+        self,
+        kb: AssetKnowledgeBase,
+        user_directives: Optional[Dict[str, Any]] = None,
+        evaluated_skips: Optional[Dict[str, Dict[str, str]]] = None,
+    ):
         self.kb = kb
         self.user_directives = user_directives or {}
         self.user_blacklist = [k.lower().strip() for k in (self.user_directives.get("blacklist") or []) if k.strip()]
         self.user_new_assets = [k.lower().strip() for k in (self.user_directives.get("new_assets") or []) if k.strip()]
         self.user_wishlist = [k.lower().strip() for k in (self.user_directives.get("wishlist") or []) if k.strip()]
+        self.evaluated_skips = {k.lower().strip(): v for k, v in (evaluated_skips or {}).items()}
 
     def audit_deal_steps(self, deal: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -563,8 +645,24 @@ class DealAuditor:
             "step": 1,
             "rule_name": "Owned Asset Match",
             "status": "PASS",
-            "detail": "未在 65+ 款已购 SaaS 资产底册中直接命中",
+            "detail": f"未在 {len(self.kb.tools)} 款已购 SaaS 资产底册中直接命中",
         })
+
+        # Step 1b: 2nd Brain Prior Evaluated SKIP / REFUND Archive
+        skip_hit = self.evaluated_skips.get(slug_low)
+        if skip_hit:
+            verdict_label = skip_hit.get("verdict") or "SKIP"
+            steps.append({
+                "step": 1,
+                "rule_name": "Evaluated Skip Archive (2nd Brain)",
+                "status": "HIT",
+                "detail": f"已在 appsumo_purchases.md 实证评估为 {verdict_label}",
+            })
+            return _verdict(
+                False,
+                "Rule 1b (2nd Brain 已评估跳过档案)",
+                f"已在 2nd Brain 实证评估为 {verdict_label}，无需重复推荐",
+            )
 
         # Step 2: Competitor overlap (with Primary-Capability Gap Exemption check)
         gap_exemption = None
@@ -618,9 +716,12 @@ class DealAuditor:
             })
 
         # Step 3: Saturated Subcategory & Category
+        exempt_labels = gap_exemption["exempt_subcategories"] if gap_exemption else []
+        saturated_sub = lookup_classification(subcategory, SATURATED_SUBCATEGORIES)
+        saturated_cat = lookup_classification(category, SATURATED_SUBCATEGORIES)
         if gap_exemption and (
-            subcategory in gap_exemption["exempt_subcategories"]
-            or category in gap_exemption["exempt_subcategories"]
+            classification_matches_any(subcategory, exempt_labels)
+            or classification_matches_any(category, exempt_labels)
         ):
             steps.append({
                 "step": 3,
@@ -628,8 +729,8 @@ class DealAuditor:
                 "status": "PASS",
                 "detail": f"分类「{category} / {subcategory}」虽已有排期工具 (Zernio/AdaptlyPost)，但本品填补「{gap_exemption['niche_label']}」真实空白",
             })
-        elif subcategory in SATURATED_SUBCATEGORIES:
-            rep = SATURATED_SUBCATEGORIES[subcategory]
+        elif saturated_sub:
+            rep = saturated_sub[1]
             steps.append({
                 "step": 3,
                 "rule_name": "Saturated Subcategory",
@@ -642,8 +743,8 @@ class DealAuditor:
                 f"所属分类「{subcategory}」已被既有资产饱和覆盖: {rep}",
                 replacement=rep,
             )
-        elif category in SATURATED_SUBCATEGORIES:
-            rep = SATURATED_SUBCATEGORIES[category]
+        elif saturated_cat:
+            rep = saturated_cat[1]
             steps.append({
                 "step": 3,
                 "rule_name": "Saturated Category",
@@ -1233,7 +1334,12 @@ def explain_deal(
 ) -> Dict[str, Any]:
     """Diagnostic-First inspector: evaluates a deal and prints or returns detailed trace."""
     kb = AssetKnowledgeBase(assets_file)
-    auditor = DealAuditor(kb)
+    evaluated_skips = (
+        load_evaluated_skip_decisions(DEFAULT_PURCHASES_MD)
+        if Path(assets_file).resolve() == Path(DEFAULT_ASSETS_MD).resolve()
+        else {}
+    )
+    auditor = DealAuditor(kb, evaluated_skips=evaluated_skips)
     slug = clean_product_slug(slug_or_url)
 
     deal = fetch_deal_by_slug(slug, bin_path=bin_path)
@@ -1369,6 +1475,70 @@ def enrich_deals_with_raw_metadata(deals: List[Dict[str, Any]]) -> List[Dict[str
             pass
 
 
+def filter_deals_to_latest_snapshot(
+    deals: List[Dict[str, Any]],
+    db_path: Optional[Path] = None,
+    min_snapshot_size: int = 100,
+) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Filters local SQLite deal rows down to the latest full catalog snapshot to drop ended deals.
+
+    Only applies when the DB has a latest snapshot_at batch containing at least `min_snapshot_size`
+    rows (so single-slug upserts never hide the catalog), and keeps any slug absent from the DB so
+    mocked unit tests stay isolated.
+    """
+    meta: Dict[str, Any] = {"stale_filtered_count": 0, "snapshot_at": None}
+    if not deals:
+        return deals, meta
+
+    candidates = [db_path] if db_path else [
+        Path.home() / "Library/Application Support/appsumo-cli/appsumo.db",
+        Path.home() / ".config/appsumo-cli/appsumo.db",
+    ]
+    if not db_path and os.getenv("APPSUMO_DB"):
+        candidates.insert(0, Path(os.getenv("APPSUMO_DB")))
+
+    chosen_db = next((p for p in candidates if p and p.exists()), None)
+    if not chosen_db:
+        return deals, meta
+
+    import sqlite3
+    conn = None
+    try:
+        conn = sqlite3.connect(chosen_db)
+        cur = conn.cursor()
+        cur.execute(
+            "SELECT snapshot_at, count(*) FROM deals GROUP BY snapshot_at ORDER BY snapshot_at DESC LIMIT 1"
+        )
+        top = cur.fetchone()
+        if not top or not top[0] or int(top[1]) < min_snapshot_size:
+            return deals, meta
+        latest_ts = str(top[0])
+        meta["snapshot_at"] = latest_ts
+
+        cur.execute("SELECT slug, snapshot_at FROM deals")
+        slug_ts = {str(r[0]): str(r[1]) for r in cur.fetchall() if r[0] is not None}
+
+        kept: List[Dict[str, Any]] = []
+        dropped = 0
+        for d in deals:
+            slug = str(d.get("slug") or "")
+            seen_ts = slug_ts.get(slug)
+            if seen_ts is not None and seen_ts < latest_ts:
+                dropped += 1
+                continue
+            kept.append(d)
+        meta["stale_filtered_count"] = dropped
+        return kept, meta
+    except Exception:
+        return deals, meta
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
 def fetch_candidate_deals(
     bin_path: str,
     limit: int = 0,
@@ -1377,13 +1547,14 @@ def fetch_candidate_deals(
 ) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
     """
     Fetches deals from AppSumo catalog with full pagination tracking.
-    Prefers fast local SQLite snapshot when available, with automatic live API fallback.
+    Prefers fast local SQLite snapshot when `prefer_local=True` (filtered to the latest full
+    snapshot so ended deals are dropped), with automatic live API fallback.
 
     Args:
         bin_path: path to appsumo binary
         limit: max deals to fetch (0 = all deals across all pages, no cap)
         scan_mode: "all_catalog" (all public deals) or "ideal" (rating >= 4.5, reviews >= 10)
-        prefer_local: if True, query local SQLite first for speed and offline safety
+        prefer_local: if True, query local SQLite first (filtered to latest full snapshot)
 
     Returns:
         (deals_list, fetch_info_dict)
@@ -1419,9 +1590,17 @@ def fetch_candidate_deals(
             data = json.loads(proc.stdout)
             deals = data.get("deals", [])
             if deals:
+                deals, snap_meta = filter_deals_to_latest_snapshot(deals)
                 fetch_info = data.get("fetch", {})
                 fetch_info["warnings"] = data.get("warnings", [])
                 fetch_info["source"] = "local_sqlite"
+                fetch_info["stale_filtered_count"] = snap_meta.get("stale_filtered_count", 0)
+                if snap_meta.get("snapshot_at"):
+                    fetch_info["snapshot_at"] = snap_meta["snapshot_at"]
+                if snap_meta.get("stale_filtered_count"):
+                    fetch_info["declared_total"] = len(deals)
+                    fetch_info["scanned_deals"] = len(deals)
+                    fetch_info["unique_deals"] = len(deals)
                 deals = enrich_deals_with_raw_metadata(deals)
                 return deals, fetch_info
         except Exception:
@@ -1923,6 +2102,7 @@ def build_notion_blocks(
     rejections: List[Tuple[Dict[str, Any], str]],
     fetch_info: Optional[Dict[str, Any]] = None,
     directives: Optional[Dict[str, Any]] = None,
+    owned_assets_count: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
     """Builds rich Notion blocks for the cadence run with pagination reconciliation audit."""
     now_str = datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
@@ -1932,11 +2112,12 @@ def build_notion_blocks(
     requests = fetch_info.get("requests", 1)
     scanned = fetch_info.get("scanned_deals") or declared
     status_str = "全量对账完整 (0 截断)" if complete else "⚠️ 注意：分页存在截断"
+    assets_label = f"{owned_assets_count} 款" if owned_assets_count is not None else "已购"
 
     callout_text = (
-        f"全量分页对账巡检：已扫描 AppSumo 目录全部 {scanned} / {declared} 款 Deals "
-        f"({status_str}，共发起 {requests} 批次请求)，"
-        f"结合 67 款已购 SaaS 资产底册及云端人工意向严格防重对账。"
+        f"全量分页对账巡检：已扫描 AppSumo 目录全部 {scanned} / {declared} 款在售 Deals "
+        f"({status_str}，共发起 {requests} 批次请求，来源: {fetch_info.get('source', 'catalog')})，"
+        f"结合 {assets_label}已购 SaaS 资产底册及云端人工意向严格防重对账。"
     )
 
     blocks = [
@@ -2090,9 +2271,9 @@ def _send_slack_request(
     url: str,
     payload: dict,
     token: str,
-    retries: int = 1,
+    retries: int = 2,
 ) -> dict:
-    """Internal helper to dispatch Slack API request with 429 retry backoff."""
+    """Internal helper to dispatch Slack API request with proxy awareness and retry backoff."""
     req = urllib.request.Request(
         url,
         data=json.dumps(payload).encode("utf-8"),
@@ -2101,9 +2282,10 @@ def _send_slack_request(
             "Content-Type": "application/json; charset=utf-8",
         },
     )
+    opener = _get_notion_opener()
     for attempt in range(retries + 1):
         try:
-            with urllib.request.urlopen(req, timeout=10) as resp:
+            with opener.open(req, timeout=15) as resp:
                 data = json.loads(resp.read().decode("utf-8"))
                 if not data.get("ok") and data.get("error") == "ratelimited" and attempt < retries:
                     time.sleep(5)
@@ -2124,6 +2306,9 @@ def _send_slack_request(
             except Exception:
                 return {"ok": False, "error": f"http_{err.code}"}
         except Exception as e:
+            if attempt < retries:
+                time.sleep(1.0 * (attempt + 1))
+                continue
             return {"ok": False, "error": str(e)}
     return {"ok": False, "error": "max_retries_exceeded"}
 
@@ -2456,16 +2641,33 @@ def run_advisor(
         kb = AssetKnowledgeBase(assets_file)
         if directives.get("new_assets"):
             for new_tool in directives["new_assets"]:
-                kb.tools[new_tool.lower()] = {
-                    "name": new_tool,
+                clean_new = str(new_tool).strip()
+                if not clean_new:
+                    continue
+                kb.tools.append({
+                    "raw_name": clean_new,
+                    "clean_name": clean_new,
                     "status": "active (cloud_doc)",
-                    "category": "Cloud Doc Declared",
-                }
-        auditor = DealAuditor(kb, user_directives=directives)
+                    "description": "Cloud Doc Declared",
+                })
+                kb.tool_names.add(clean_new.lower())
+                kb.normalized_names.add(re.sub(r"[^a-z0-9]", "", clean_new.lower()))
+        evaluated_skips = (
+            load_evaluated_skip_decisions(DEFAULT_PURCHASES_MD)
+            if Path(assets_file).resolve() == Path(DEFAULT_ASSETS_MD).resolve()
+            else {}
+        )
+        auditor = DealAuditor(kb, user_directives=directives, evaluated_skips=evaluated_skips)
         bin_path = resolve_binary()
 
-        # 2. Fetch candidates with full pagination tracking
-        deals, fetch_info = fetch_candidate_deals(bin_path, limit=limit, scan_mode=scan_mode)
+        # 2. Fetch live catalog first so ended deals disappear immediately; fall back to snapshot-filtered SQLite
+        deals, fetch_info = fetch_candidate_deals(
+            bin_path, limit=limit, scan_mode=scan_mode, prefer_local=False
+        )
+        if not deals:
+            deals, fetch_info = fetch_candidate_deals(
+                bin_path, limit=limit, scan_mode=scan_mode, prefer_local=True
+            )
         if not deals:
             return {
                 "status": "no_data",
@@ -2503,6 +2705,8 @@ def run_advisor(
             "unique_deals": fetch_info.get("unique_deals", len(deals)),
             "complete_pagination": pagination_complete,
             "requests_count": requests_count,
+            "catalog_source": fetch_info.get("source", "unknown"),
+            "stale_filtered_count": fetch_info.get("stale_filtered_count", 0),
             "pagination_truncated": fetch_info.get("truncated", False),
             "pagination_warnings": fetch_info.get("warnings", []),
             "owned_assets_indexed": len(kb.tools),
@@ -2538,7 +2742,7 @@ def run_advisor(
                 f"# AppSumo Weekly Buy Advisor Receipt - {today_str}",
                 "",
                 f"- **Cadence ID**: `{CADENCE_ID}`",
-                f"- **全量分页对账**: 实际扫描 {scanned_deals} / 官方声明 {declared_total} 款 (审计 {len(deals)} 款, 完整性: {'✅ 完整零截断' if pagination_complete else '⚠️ 存在截断'}, 请求批次: {requests_count})",
+                f"- **全量分页对账**: 实际扫描 {scanned_deals} / 官方声明 {declared_total} 款 (审计 {len(deals)} 款, 来源: `{fetch_info.get('source', 'unknown')}`, 完整性: {'✅ 完整零截断' if pagination_complete else '⚠️ 存在截断'}, 请求批次: {requests_count})",
                 f"- **Audited Deals**: {len(deals)}",
                 f"- **Owned Assets Indexed**: {len(kb.tools)}",
                 f"- **Recommended Count**: {len(recommended)}",
@@ -2586,15 +2790,21 @@ def run_advisor(
             notion_synced = False
             if notion_page_id:
                 try:
-                    blocks = build_notion_blocks(len(deals), recommended, rejections, fetch_info=fetch_info, directives=directives)
-                    sync_co_maintained_notion_doc(
+                    blocks = build_notion_blocks(
+                        len(deals),
+                        recommended,
+                        rejections,
+                        fetch_info=fetch_info,
+                        directives=directives,
+                        owned_assets_count=len(kb.tools),
+                    )
+                    notion_synced = bool(sync_co_maintained_notion_doc(
                         page_id=notion_page_id,
                         title="⭐️ AppSumo 协同采购决策与资产对账中枢 (AppSumo Buy Advisor Hub)",
                         new_agent_blocks=blocks,
                         directives=directives,
                         token=token,
-                    )
-                    notion_synced = True
+                    ))
                 except Exception as e:
                     print(f"Notice: Notion sync failed: {e}", file=sys.stderr)
 
@@ -2619,6 +2829,8 @@ def run_advisor(
                 "declared_total": declared_total,
                 "complete_pagination": pagination_complete,
                 "requests_count": requests_count,
+                "catalog_source": fetch_info.get("source", "unknown"),
+                "stale_filtered_count": fetch_info.get("stale_filtered_count", 0),
                 "recommended_count": len(recommended),
                 "cloud_directives_found": directives.get("raw_directives_found", False),
                 "receipt_path": str(receipt_path),

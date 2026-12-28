@@ -25,10 +25,13 @@ from appsumo_buy_advisor import (
     COMPETITOR_TO_OWNED_ASSET,
     SATURATED_SUBCATEGORIES,
     build_notion_blocks,
+    filter_deals_to_latest_snapshot,
+    load_evaluated_skip_decisions,
     clean_product_slug,
     explain_deal,
     fetch_candidate_deals,
     is_marker_valid_for_iso_week,
+    lookup_classification,
     notify_slack_summary,
     redeliver_notifications,
     run_advisor,
@@ -817,6 +820,147 @@ status: active
         self.assertIn("seedance-video-generator", res["reason"])
 
 
+# Captured 2026-12-14 from `appsumo deals list --local --json` (fields the auditor reads).
+# The CLI row carries the taxonomy slug; enrich_deals_with_raw_metadata then overwrites it
+# with the human-readable label from raw SQLite JSON, which is what the full scan audits.
+SLASHSPACE_CLI_ROW = {
+    "id": 269011,
+    "name": "Slashspace",
+    "slug": "slashspace",
+    "url": "/products/slashspace/",
+    "price": 69,
+    "average_rating": 4.92,
+    "review_count": 25,
+    "is_free": False,
+    "category": "chatbots-ai-agents",
+    "subcategory": "AI Agents",
+    "alternative_to": ["Miro", "Poppy AI", "ChatGPT"],
+    "card_description": "One Collaborative Visual AI workspace for your agents, teams.",
+}
+SLASHSPACE_ENRICHED_CATEGORY = "Chatbots & AI Agents"
+
+
+class TestClassificationNormalization(unittest.TestCase):
+    """Full scan (human labels) and `explain` (taxonomy slugs) must reach the same verdict."""
+
+    def setUp(self):
+        self.temp_file = NamedTemporaryFile(mode="w+", delete=False, suffix=".md", encoding="utf-8")
+        self.temp_file.write(SAMPLE_ASSETS_MD)
+        self.temp_file.flush()
+        self.temp_file.close()
+        self.auditor = DealAuditor(AssetKnowledgeBase(Path(self.temp_file.name)))
+
+    def tearDown(self):
+        Path(self.temp_file.name).unlink(missing_ok=True)
+
+    def _neutral_deal(self, **overrides):
+        deal = {
+            "name": "Neutral Workspace",
+            "slug": "neutral-workspace",
+            "price": 59,
+            "average_rating": 4.9,
+            "review_count": 30,
+            "category": "",
+            "subcategory": "",
+            "alternative_to": [],
+            "card_description": "A tool",
+        }
+        deal.update(overrides)
+        return deal
+
+    def test_lookup_resolves_label_lowercase_and_slug_forms(self):
+        for value in ("Chatbots & AI Agents", "chatbots & ai agents", "chatbots-ai-agents", " Chatbots  &  AI Agents "):
+            hit = lookup_classification(value, SATURATED_SUBCATEGORIES)
+            self.assertIsNotNone(hit, value)
+            self.assertIn("CX Genie", hit[1], value)
+        for value in ("AI Agents", "ai agents", "ai-agents"):
+            hit = lookup_classification(value, SATURATED_SUBCATEGORIES)
+            self.assertIsNotNone(hit, value)
+            self.assertIn("CX Genie", hit[1], value)
+
+    def test_lookup_prefers_exact_key_and_rejects_blank_or_unknown(self):
+        self.assertEqual(lookup_classification("CRM", SATURATED_SUBCATEGORIES)[0], "CRM")
+        self.assertEqual(lookup_classification("crm", SATURATED_SUBCATEGORIES)[0], "crm")
+        self.assertIsNone(lookup_classification("", SATURATED_SUBCATEGORIES))
+        self.assertIsNone(lookup_classification(None, SATURATED_SUBCATEGORIES))
+        self.assertIsNone(lookup_classification("Visual Collaboration", SATURATED_SUBCATEGORIES))
+
+    def test_human_readable_category_is_saturated(self):
+        res = self.auditor.audit_deal_steps(self._neutral_deal(category="Chatbots & AI Agents", subcategory="Whiteboards"))
+        self.assertFalse(res["should_recommend"])
+        self.assertEqual(res["triggered_rule"], "Rule 3 (饱和分类拦截)")
+        self.assertIn("CX Genie", res["reason"])
+
+    def test_ai_agents_subcategory_is_saturated(self):
+        res = self.auditor.audit_deal_steps(self._neutral_deal(subcategory="AI Agents"))
+        self.assertFalse(res["should_recommend"])
+        self.assertEqual(res["triggered_rule"], "Rule 3 (饱和分类拦截)")
+        self.assertIn("CX Genie", res["reason"])
+
+    def test_label_and_slug_category_reach_identical_verdict(self):
+        # Without the Poppy AI alternative, Rule 3 alone must decide, for both shapes.
+        verdicts = []
+        for category in ("chatbots-ai-agents", SLASHSPACE_ENRICHED_CATEGORY):
+            deal = dict(SLASHSPACE_CLI_ROW, category=category, subcategory="", alternative_to=["Miro"])
+            res = self.auditor.audit_deal_steps(deal)
+            verdicts.append((res["should_recommend"], res["triggered_rule"], res["replacement"]))
+        self.assertEqual(verdicts[0], verdicts[1])
+        self.assertFalse(verdicts[0][0])
+        self.assertEqual(verdicts[0][1], "Rule 3 (饱和分类拦截)")
+
+    def test_poppy_ai_alternative_maps_to_poppy_mcp(self):
+        self.assertIn("poppy ai", COMPETITOR_TO_OWNED_ASSET)
+        res = self.auditor.audit_deal_steps(self._neutral_deal(alternative_to=["Poppy AI"]))
+        self.assertFalse(res["should_recommend"])
+        self.assertIn("poppy-mcp", res["reason"])
+
+    def test_slashspace_rejected_through_fetch_candidate_deals(self):
+        cli_stdout = json.dumps({
+            "deals": [dict(SLASHSPACE_CLI_ROW)],
+            "fetch": {"unique_deals": 1, "declared_total": 1, "complete": True, "requests": 1},
+            "warnings": [],
+        })
+
+        def fake_enrich(deals):
+            return [dict(d, category=SLASHSPACE_ENRICHED_CATEGORY) for d in deals]
+
+        with mock.patch("subprocess.run", return_value=mock.MagicMock(stdout=cli_stdout, returncode=0)), \
+                mock.patch("appsumo_buy_advisor.enrich_deals_with_raw_metadata", side_effect=fake_enrich):
+            deals, fetch_info = fetch_candidate_deals("appsumo", scan_mode="all_catalog", prefer_local=True)
+
+        self.assertEqual(fetch_info.get("source"), "local_sqlite")
+        self.assertEqual(deals[0]["category"], SLASHSPACE_ENRICHED_CATEGORY)
+        rec, reason, _ = self.auditor.audit_deal(deals[0])
+        self.assertFalse(rec)
+        self.assertIn("poppy-mcp", reason)
+        # Competitor and subcategory stripped: the enriched human-readable category alone
+        # must still hit the saturated "chatbots-ai-agents" key (the original miss).
+        rec_cat, reason_cat, _ = self.auditor.audit_deal(
+            dict(deals[0], alternative_to=["Miro", "ChatGPT"], subcategory="")
+        )
+        self.assertFalse(rec_cat)
+        self.assertIn(SLASHSPACE_ENRICHED_CATEGORY, reason_cat)
+        self.assertIn("CX Genie", reason_cat)
+
+    def test_gap_exemption_uses_the_same_normalization(self):
+        exemption = {
+            "niche_label": "Test Niche",
+            "existing_boundary_note": "test boundary",
+            "exempt_co_alternatives": [],
+            "exempt_subcategories": ["chatbots-ai-agents"],
+        }
+        with mock.patch.dict("appsumo_buy_advisor.GAP_EXEMPT_COMPETITORS", {"gapco": exemption}, clear=True):
+            for category in ("chatbots-ai-agents", "Chatbots & AI Agents"):
+                res = self.auditor.audit_deal_steps(self._neutral_deal(category=category, alternative_to=["GapCo"]))
+                step3 = [s for s in res["steps"] if s["step"] == 3][0]
+                self.assertEqual(step3["status"], "PASS", category)
+                self.assertIn("Gap Exemption", step3["rule_name"], category)
+            # A category outside the exemption is still saturated.
+            res = self.auditor.audit_deal_steps(self._neutral_deal(subcategory="CRM", alternative_to=["GapCo"]))
+            self.assertFalse(res["should_recommend"])
+            self.assertEqual(res["triggered_rule"], "Rule 3 (饱和分类拦截)")
+
+
 class TestSlackNotification(unittest.TestCase):
     def test_missing_token_returns_skipped_hermetically(self):
         result = {
@@ -835,8 +979,8 @@ class TestSlackNotification(unittest.TestCase):
                 self.assertEqual(res["status"], "skipped")
                 self.assertIsNone(res["ts"])
 
-    @mock.patch("urllib.request.urlopen")
-    def test_successful_slack_notification(self, mock_urlopen):
+    @mock.patch("appsumo_buy_advisor._get_notion_opener")
+    def test_successful_slack_notification(self, mock_get_opener):
         class FakeResponse:
             def read(self):
                 return b'{"ok": true, "ts": "1234567890.123456"}'
@@ -845,7 +989,8 @@ class TestSlackNotification(unittest.TestCase):
             def __exit__(self, *args):
                 pass
 
-        mock_urlopen.return_value = FakeResponse()
+        mock_open = mock_get_opener.return_value.open
+        mock_open.return_value = FakeResponse()
         result = {
             "audited_count": 540,
             "owned_assets_indexed": 69,
@@ -866,14 +1011,14 @@ class TestSlackNotification(unittest.TestCase):
         )
         self.assertEqual(res["status"], "posted")
         self.assertEqual(res["ts"], "1234567890.123456")
-        self.assertTrue(mock_urlopen.called)
-        req = mock_urlopen.call_args[0][0]
+        self.assertTrue(mock_open.called)
+        req = mock_open.call_args[0][0]
         self.assertIn("chat.postMessage", req.full_url)
 
-    @mock.patch("urllib.request.urlopen")
-    def test_slack_notification_updates_existing_message_with_thread(self, mock_urlopen):
+    @mock.patch("appsumo_buy_advisor._get_notion_opener")
+    def test_slack_notification_updates_existing_message_with_thread(self, mock_get_opener):
         call_count = 0
-        def fake_urlopen(req, timeout=10):
+        def fake_urlopen(req, timeout=15):
             nonlocal call_count
             call_count += 1
             class FakeResp:
@@ -889,7 +1034,8 @@ class TestSlackNotification(unittest.TestCase):
                     pass
             return FakeResp(call_count)
 
-        mock_urlopen.side_effect = fake_urlopen
+        mock_open = mock_get_opener.return_value.open
+        mock_open.side_effect = fake_urlopen
         result = {
             "audited_count": 550,
             "owned_assets_indexed": 69,
@@ -906,20 +1052,20 @@ class TestSlackNotification(unittest.TestCase):
         self.assertEqual(res["ts"], "new_updated_ts_9999")
         self.assertEqual(call_count, 2)
         # Call 1 was chat.update
-        req1 = mock_urlopen.call_args_list[0][0][0]
+        req1 = mock_open.call_args_list[0][0][0]
         self.assertIn("chat.update", req1.full_url)
         body1 = json.loads(req1.data.decode("utf-8"))
         self.assertEqual(body1.get("ts"), "1111111111.222222")
         # Call 2 was threaded reply on existing_ts
-        req2 = mock_urlopen.call_args_list[1][0][0]
+        req2 = mock_open.call_args_list[1][0][0]
         self.assertIn("chat.postMessage", req2.full_url)
         body2 = json.loads(req2.data.decode("utf-8"))
         self.assertEqual(body2.get("thread_ts"), "1111111111.222222")
 
-    @mock.patch("urllib.request.urlopen")
-    def test_slack_notification_fallback_if_message_deleted(self, mock_urlopen):
+    @mock.patch("appsumo_buy_advisor._get_notion_opener")
+    def test_slack_notification_fallback_if_message_deleted(self, mock_get_opener):
         call_count = 0
-        def fake_urlopen(req, timeout=10):
+        def fake_urlopen(req, timeout=15):
             nonlocal call_count
             call_count += 1
             class FakeResp:
@@ -935,7 +1081,8 @@ class TestSlackNotification(unittest.TestCase):
                     pass
             return FakeResp(call_count)
 
-        mock_urlopen.side_effect = fake_urlopen
+        mock_open = mock_get_opener.return_value.open
+        mock_open.side_effect = fake_urlopen
         result = {
             "audited_count": 550,
             "owned_assets_indexed": 69,
@@ -952,16 +1099,16 @@ class TestSlackNotification(unittest.TestCase):
         self.assertEqual(res["ts"], "fallback_post_ts_7777")
         self.assertEqual(call_count, 2)
         # Call 2 must be chat.postMessage and must NOT have "ts"
-        req2 = mock_urlopen.call_args_list[1][0][0]
+        req2 = mock_open.call_args_list[1][0][0]
         self.assertIn("chat.postMessage", req2.full_url)
         body2 = json.loads(req2.data.decode("utf-8"))
         self.assertNotIn("ts", body2)
 
     @mock.patch("time.sleep", return_value=None)
-    @mock.patch("urllib.request.urlopen")
-    def test_slack_rate_limit_backoff_and_retry(self, mock_urlopen, mock_sleep):
+    @mock.patch("appsumo_buy_advisor._get_notion_opener")
+    def test_slack_rate_limit_backoff_and_retry(self, mock_get_opener, mock_sleep):
         call_count = 0
-        def fake_urlopen(req, timeout=10):
+        def fake_urlopen(req, timeout=15):
             nonlocal call_count
             call_count += 1
             if call_count == 1:
@@ -978,7 +1125,8 @@ class TestSlackNotification(unittest.TestCase):
                     pass
             return FakeResp()
 
-        mock_urlopen.side_effect = fake_urlopen
+        mock_open = mock_get_opener.return_value.open
+        mock_open.side_effect = fake_urlopen
         result = {"audited_count": 100, "owned_assets_indexed": 69, "recommended": []}
         res = notify_slack_summary(result, "fake-notion-id", channel="C091GLVKLJU", token="xoxp-fake")
         self.assertEqual(res["status"], "posted")
@@ -986,8 +1134,8 @@ class TestSlackNotification(unittest.TestCase):
         self.assertEqual(call_count, 2)
         self.assertTrue(mock_sleep.called)
 
-    @mock.patch("urllib.request.urlopen")
-    def test_block_kit_overflow_budget_protection(self, mock_urlopen):
+    @mock.patch("appsumo_buy_advisor._get_notion_opener")
+    def test_block_kit_overflow_budget_protection(self, mock_get_opener):
         class FakeResponse:
             def read(self):
                 return b'{"ok": true, "ts": "overflow_test_ts"}'
@@ -996,7 +1144,8 @@ class TestSlackNotification(unittest.TestCase):
             def __exit__(self, *args):
                 pass
 
-        mock_urlopen.return_value = FakeResponse()
+        mock_open = mock_get_opener.return_value.open
+        mock_open.return_value = FakeResponse()
         twenty_deals = [
             {"name": f"Deal {i}", "price": 49.0, "url": f"https://appsumo.com/deal-{i}", "reason": f"Reason {i}"}
             for i in range(20)
@@ -1004,7 +1153,7 @@ class TestSlackNotification(unittest.TestCase):
         result = {"audited_count": 500, "owned_assets_indexed": 69, "recommended": twenty_deals}
         res = notify_slack_summary(result, "fake-notion-id", channel="C091GLVKLJU", token="xoxp-fake")
         self.assertEqual(res["status"], "posted")
-        req = mock_urlopen.call_args[0][0]
+        req = mock_open.call_args[0][0]
         body = json.loads(req.data.decode("utf-8"))
         blocks = body.get("blocks", [])
         self.assertLessEqual(len(blocks), 40)
@@ -1176,6 +1325,110 @@ class TestDeliveryPipeline(unittest.TestCase):
                 finally:
                     shutil.rmtree(state_dir, ignore_errors=True)
                     _ = real_datetime
+
+    def test_filter_deals_to_latest_snapshot_drops_ended_rows(self):
+        import sqlite3
+        with tempfile.TemporaryDirectory() as tmpdir:
+            db_path = Path(tmpdir) / "appsumo.db"
+            conn = sqlite3.connect(db_path)
+            conn.execute("CREATE TABLE deals (slug text primary key, snapshot_at text not null)")
+            latest = "2026-12-28T01:11:23Z"
+            stale = "2026-11-30T01:00:56Z"
+            rows = [(f"live-{i}", latest) for i in range(105)] + [("depositphotos", stale)]
+            conn.executemany("INSERT INTO deals (slug, snapshot_at) VALUES (?, ?)", rows)
+            conn.commit()
+            conn.close()
+
+            sample = [{"slug": "live-0"}, {"slug": "depositphotos"}, {"slug": "unseen-mock"}]
+            kept, meta = filter_deals_to_latest_snapshot(sample, db_path=db_path, min_snapshot_size=100)
+            kept_slugs = [d["slug"] for d in kept]
+            self.assertIn("live-0", kept_slugs)
+            self.assertIn("unseen-mock", kept_slugs)
+            self.assertNotIn("depositphotos", kept_slugs)
+            self.assertEqual(meta["stale_filtered_count"], 1)
+            self.assertEqual(meta["snapshot_at"], latest)
+
+    def test_load_evaluated_skip_decisions_and_audit_rejects(self):
+        with tempfile.TemporaryDirectory() as tmpdir:
+            purchases = Path(tmpdir) / "appsumo_purchases.md"
+            purchases.write_text(
+                "### Opticks (`appsumo.com/products/opticks`, evaluated 2026-12-24) — **SKIP (Low Active Ad Spend)**\n"
+                "### Reach MCP (`appsumo.com/products/reach-mcp/`, evaluated 2026-12-24) — **REFUND / SKIP (Existing Order)**\n",
+                encoding="utf-8",
+            )
+            skips = load_evaluated_skip_decisions(purchases)
+            self.assertIn("opticks", skips)
+            self.assertIn("reach-mcp", skips)
+
+            kb = AssetKnowledgeBase(Path(tmpdir) / "missing_assets.md")
+            auditor = DealAuditor(kb, evaluated_skips=skips)
+            res = auditor.audit_deal_steps({
+                "name": "Opticks",
+                "slug": "opticks",
+                "price": 69,
+                "original_price": 720,
+                "average_rating": 4.53,
+                "review_count": 19,
+                "category": "paid-ads",
+                "subcategory": "Affiliate Marketing",
+                "card_description": "Stop ad fraud",
+            })
+            self.assertFalse(res["should_recommend"])
+            self.assertIn("Rule 1b", res["triggered_rule"])
+
+    def test_build_notion_blocks_uses_dynamic_owned_assets_count(self):
+        blocks = build_notion_blocks(
+            audited_count=544,
+            recommended=[],
+            rejections=[],
+            fetch_info={"declared_total": 544, "scanned_deals": 544, "complete": True, "requests": 6, "source": "live_api"},
+            owned_assets_count=76,
+        )
+        text_content = json.dumps(blocks, ensure_ascii=False)
+        self.assertIn("76 款已购 SaaS 资产底册", text_content)
+        self.assertIn("live_api", text_content)
+        self.assertNotIn("67 款已购", text_content)
+
+    def test_run_advisor_cloud_new_assets_does_not_crash(self):
+        fake_deal = {
+            "name": "AcmeTool",
+            "slug": "acmetool",
+            "price": 49,
+            "original_price": 199,
+            "average_rating": 4.9,
+            "review_count": 50,
+            "category": "operations",
+            "subcategory": "Workflows",
+            "url": "/products/acmetool/",
+            "card_description": "Unique tool",
+        }
+        with tempfile.TemporaryDirectory() as tmpdir:
+            fake_assets = Path(tmpdir) / "assets.md"
+            fake_assets.write_text("# Assets\n", encoding="utf-8")
+            with mock.patch("appsumo_buy_advisor.CADENCE_ID", "TEST-CADENCE-NEW-ASSET"), \
+                 mock.patch("appsumo_buy_advisor.fetch_cloud_doc_directives", return_value={
+                     "wishlist": [], "blacklist": [], "new_assets": ["AcmeTool"], "feedback": [], "raw_directives_found": True
+                 }), \
+                 mock.patch("appsumo_buy_advisor.fetch_candidate_deals", return_value=([fake_deal], {"complete": True, "declared_total": 1, "source": "live_api"})), \
+                 mock.patch("appsumo_buy_advisor.sync_co_maintained_notion_doc", return_value=False) as mock_notion, \
+                 mock.patch("appsumo_buy_advisor.notify_slack_summary", return_value={"status": "posted", "ts": "1.2", "error": None}):
+                state_dir = Path(__file__).resolve().parent.parent / ".run/cadence" / "TEST-CADENCE-NEW-ASSET"
+                shutil.rmtree(state_dir, ignore_errors=True)
+                try:
+                    with mock.patch.dict(os.environ, {"NOTION_TOKEN": "fake-token"}):
+                        res = run_advisor(
+                            assets_file=fake_assets,
+                            notion_page_id="fake-page",
+                            force=True,
+                            notify_slack=True,
+                        )
+                    self.assertEqual(res["recommended_count"], 0)
+                    state_json = json.loads((state_dir / "state.json").read_text(encoding="utf-8"))
+                    self.assertFalse(state_json["notion_synced"])
+                    self.assertEqual(state_json["catalog_source"], "live_api")
+                    self.assertTrue(mock_notion.called)
+                finally:
+                    shutil.rmtree(state_dir, ignore_errors=True)
 
 
 if __name__ == "__main__":
