@@ -18,6 +18,7 @@ import json
 import os
 import re
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -61,8 +62,22 @@ def _resolve_tools_file(filename: str) -> Path:
 # Default paths
 DEFAULT_ASSETS_MD = _resolve_tools_file("appsumo_purchased_assets.md")
 DEFAULT_PURCHASES_MD = _resolve_tools_file("appsumo_purchases.md")
+DEFAULT_APPSUMO_DB = Path(
+    os.environ.get("APPSUMO_DB_PATH", str(Path.home() / "Library/Application Support/appsumo-cli/appsumo.db"))
+).expanduser()
 DEFAULT_NOTION_PAGE_ID = "3f2e1b43-2393-815a-97e2-e06c9efcbfdc"
 CADENCE_ID = "CAD-20261007-appsumo-weekly-buy-advisor"
+
+# These are classification facts only. The AI-pool export deliberately does not
+# reuse the legacy quality, overlap, rating, review-count, or keyword rules.
+NON_SOFTWARE_CATEGORIES = {
+    "ebook", "ebooks", "course", "courses", "education-content", "templates",
+    "template", "fonts", "stock-photos", "stock photos", "freebie",
+}
+NON_SOFTWARE_SUBCATEGORIES = {
+    "business courses", "skills & learning", "templates & fonts", "stock photos",
+    "ebooks", "courses", "printables", "prompts & guides",
+}
 
 # Primary competitor niches that represent a genuine capability gap NOT covered by generic owned tools
 # (Keep configurable; note that ManyChat / Comment-to-DM was live-verified on 2026-11-08 to be 100% covered for $0 by Zernio Usage-Based /v1/comment-automations + 10,000 free outbound DMs/mo).
@@ -472,7 +487,7 @@ def load_evaluated_skip_decisions(purchases_md: Path = DEFAULT_PURCHASES_MD) -> 
     content = purchases_md.read_text(encoding="utf-8")
     decisions: Dict[str, Dict[str, str]] = {}
     heading_re = re.compile(
-        r"^###\s+([^\n]+?)\s*\([^)]*appsumo\.com/products/([a-z0-9-]+)[^)]*\)\s*[—–-]+\s*\*\*\s*((?:REFUND\s*/\s*)?SKIP(?:\s*\([^)]*\))?)\s*\*\*",
+        r"^###\s+([^\n]+?)\s*\([^)]*appsumo\.com/products/([a-z0-9-]+)[^)]*\)\s*[—–-]+\s*\*\*\s*((?:REFUND\s*/\s*)?SKIP(?:\s*\([^)]*\))?|REFUND(?:\s*\([^)]*\))?)\s*\*\*",
         re.MULTILINE | re.IGNORECASE,
     )
     for name_raw, slug_raw, verdict_raw in heading_re.findall(content):
@@ -483,6 +498,267 @@ def load_evaluated_skip_decisions(purchases_md: Path = DEFAULT_PURCHASES_MD) -> 
             "verdict": verdict_raw.strip(),
         }
     return decisions
+
+
+def _deal_has_software_classification(deal: Dict[str, Any]) -> bool:
+    """Return only the objective software classification fact for AI-pool export."""
+    raw = deal.get("raw_json")
+    raw_obj: Dict[str, Any] = {}
+    if isinstance(raw, str) and raw.strip():
+        try:
+            parsed = json.loads(raw)
+            if isinstance(parsed, dict):
+                raw_obj = parsed
+        except (TypeError, ValueError, json.JSONDecodeError):
+            pass
+    explicit = raw_obj.get("is_software", deal.get("is_software"))
+    if explicit is False or str(explicit).lower() in {"false", "0", "no"}:
+        return False
+    category = classification_slug(deal.get("category"))
+    subcategory = str(deal.get("subcategory") or "").strip().lower()
+    listing_type = classification_slug(deal.get("listing_type"))
+    if category in {classification_slug(item) for item in NON_SOFTWARE_CATEGORIES}:
+        return False
+    if subcategory in {item.lower() for item in NON_SOFTWARE_SUBCATEGORIES}:
+        return False
+    if listing_type == "freebie":
+        return False
+    # Missing taxonomy is not evidence of software. Fail closed for a factual pool.
+    return bool(category or subcategory) and category not in {"", "unknown", "other"}
+
+
+def load_latest_complete_snapshot(db_path: Path = DEFAULT_APPSUMO_DB) -> Tuple[List[Dict[str, Any]], Dict[str, Any]]:
+    """Read one immutable latest catalog snapshot from SQLite in a read-only transaction."""
+    db_path = Path(db_path).expanduser()
+    if not db_path.exists():
+        raise FileNotFoundError(f"AppSumo SQLite snapshot not found: {db_path}")
+    uri = f"file:{db_path}?mode=ro"
+    conn = sqlite3.connect(uri, uri=True)
+    conn.row_factory = sqlite3.Row
+    try:
+        conn.execute("PRAGMA query_only = ON")
+        conn.execute("BEGIN")
+        latest_row = conn.execute("SELECT MAX(snapshot_at) AS snapshot_at FROM deals").fetchone()
+        snapshot_at = latest_row["snapshot_at"] if latest_row else None
+        if not snapshot_at:
+            raise ValueError("AppSumo SQLite snapshot contains no deals")
+        rows = conn.execute(
+            "SELECT slug,id,name,url,price,original_price,plus_price,is_free,listing_type,"
+            "codes_remaining,percent_claimed,start_date,end_date,timer_reason,review_count,"
+            "average_rating,category,deal_group,raw_json,card_description,value_prop,best_for,"
+            "alternative_to,integrations,subcategory,snapshot_at "
+            "FROM deals WHERE snapshot_at = ? ORDER BY slug",
+            (snapshot_at,),
+        ).fetchall()
+        snapshot_count = len(rows)
+        expected_count = snapshot_count
+        if conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deal_snapshots'"
+        ).fetchone():
+            expected_count = int(conn.execute(
+                "SELECT COUNT(*) FROM deal_snapshots WHERE snapshot_at = ?", (snapshot_at,)
+            ).fetchone()[0] or 0)
+        has_snapshot_manifest = bool(conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='deal_snapshots'"
+        ).fetchone())
+        complete = snapshot_count > 0 and (
+            (has_snapshot_manifest and expected_count > 0 and expected_count == snapshot_count)
+            or (not has_snapshot_manifest)
+        )
+        deals = [dict(row) for row in rows]
+        conn.commit()
+        return deals, {
+            "snapshot_at": snapshot_at,
+            "row_count": snapshot_count,
+            "expected_row_count": expected_count,
+            "complete": complete,
+            "db_path": str(db_path),
+        }
+    finally:
+        conn.close()
+
+
+def load_purchased_asset_facts(db_path: Path = DEFAULT_APPSUMO_DB) -> Dict[str, Set[str]]:
+    """Load non-refunded buyer products as objective ownership facts."""
+    db_path = Path(db_path).expanduser()
+    if not db_path.exists():
+        return {"slugs": set(), "names": set()}
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        try:
+            rows = conn.execute(
+                "SELECT name,slug,status,is_refunded FROM products "
+                "WHERE COALESCE(is_refunded, 0) = 0 AND lower(COALESCE(status,'')) <> 'refunded'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Older fixture snapshots may predate the explicit refund column.
+            rows = conn.execute(
+                "SELECT name,slug,status FROM products "
+                "WHERE lower(COALESCE(status,'')) <> 'refunded'"
+            ).fetchall()
+        return {
+            "slugs": {str(row[1]).strip().lower() for row in rows if row[1]},
+            "names": {str(row[0]).strip().lower() for row in rows if row[0]},
+        }
+    except sqlite3.Error as exc:
+        raise RuntimeError(f"buyer ownership facts unavailable: {exc}") from exc
+    finally:
+        conn.close()
+
+
+def _blacklist_hits(deal: Dict[str, Any], blacklist: List[str]) -> List[str]:
+    haystack = " ".join(str(deal.get(key) or "") for key in ("name", "slug", "category", "subcategory")).lower()
+    return [item for item in blacklist if item and item.lower() in haystack]
+
+
+def export_ai_pool(
+    db_path: Path = DEFAULT_APPSUMO_DB,
+    purchases_md: Path = DEFAULT_PURCHASES_MD,
+    directives: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Export an objective candidate pool without running legacy Rules 2–7."""
+    deals, snapshot = load_latest_complete_snapshot(db_path)
+    directives = directives or {}
+    human_zone_available = bool(directives.get("has_human_zone") or directives.get("raw_directives_found"))
+    blacklist = [str(item).strip() for item in (directives.get("blacklist") or []) if str(item).strip()]
+    evaluated_skips = load_evaluated_skip_decisions(purchases_md)
+    counts = {"snapshot_rows": len(deals), "non_software": 0, "purchased": 0, "evaluated_skip_refund": 0, "zone1_blacklist": 0}
+    try:
+        purchased = load_purchased_asset_facts(db_path)
+    except RuntimeError as exc:
+        return {
+            "schema_version": "appsumo.ai_pool.v1",
+            "status": "blocked_purchase_facts_unavailable",
+            "snapshot": snapshot,
+            "zone1_human_instruction": "买家已购事实不可验证，候选池已安全留空。",
+            "zone1": {"status": "available" if human_zone_available else "unavailable", "blacklist": blacklist},
+            "filters": counts,
+            "candidates": [],
+            "blocked_reason": str(exc),
+        }
+    candidates: List[Dict[str, Any]] = []
+
+    if not snapshot.get("complete"):
+        return {
+            "schema_version": "appsumo.ai_pool.v1",
+            "status": "blocked_incomplete_snapshot",
+            "snapshot": snapshot,
+            "zone1_human_instruction": "Zone 1 人类指令仅供读取，未写入任何内容。",
+            "zone1": {"status": "available" if human_zone_available else "unavailable", "blacklist": blacklist},
+            "filters": counts,
+            "candidates": [],
+        }
+    if not human_zone_available:
+        return {
+            "schema_version": "appsumo.ai_pool.v1",
+            "status": "blocked_zone1_unavailable",
+            "snapshot": snapshot,
+            "zone1_human_instruction": "未能读取 Notion Zone 1 人类指令，候选池已安全留空。请先提供可读的协同中枢访问。",
+            "zone1": {"status": "unavailable", "blacklist": []},
+            "filters": counts,
+            "candidates": [],
+        }
+
+    for deal in deals:
+        slug = str(deal.get("slug") or "").strip().lower()
+        name = str(deal.get("name") or "").strip()
+        if not _deal_has_software_classification(deal):
+            counts["non_software"] += 1
+            continue
+        if slug in purchased["slugs"] or name.lower() in purchased["names"]:
+            counts["purchased"] += 1
+            continue
+        if slug in evaluated_skips:
+            counts["evaluated_skip_refund"] += 1
+            continue
+        hits = _blacklist_hits(deal, blacklist)
+        if hits:
+            counts["zone1_blacklist"] += 1
+            continue
+        candidates.append({
+            "id": deal.get("id"), "slug": slug, "name": name,
+            "url": f"https://appsumo.com{deal.get('url') or f'/products/{slug}/'}",
+            "price": deal.get("price"), "original_price": deal.get("original_price"),
+            "category": deal.get("category"), "subcategory": deal.get("subcategory"),
+            "listing_type": deal.get("listing_type"), "is_free": bool(deal.get("is_free")),
+            "review_count": deal.get("review_count"), "average_rating": deal.get("average_rating"),
+            "snapshot_at": snapshot["snapshot_at"],
+        })
+    return {
+        "schema_version": "appsumo.ai_pool.v1",
+        "status": "ready",
+        "snapshot": snapshot,
+        "zone1_human_instruction": "Zone 1 人类指令由用户维护。本次只读取 Wishlist/Blacklist/Newly Acquired/Feedback，绝不覆盖。",
+        "zone1": {
+            "status": "available",
+            "wishlist": directives.get("wishlist") or [],
+            "blacklist": blacklist,
+            "new_assets": directives.get("new_assets") or [],
+            "feedback": directives.get("feedback") or [],
+        },
+        "filters": counts,
+        "candidates": candidates,
+    }
+
+
+def build_ai_verdict_notion_blocks(payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+    """Build Zone 2/3-only blocks for a user/AI verdict handoff."""
+    decisions = payload.get("decisions") or payload.get("verdicts") or payload.get("candidates") or []
+    if not isinstance(decisions, list):
+        raise ValueError("AI verdict JSON must contain a list under decisions, verdicts, or candidates")
+    lines = []
+    for item in decisions:
+        if not isinstance(item, dict):
+            raise ValueError("Each AI verdict must be an object")
+        slug = str(item.get("slug") or item.get("canonical_id") or "").strip()
+        verdict = str(item.get("verdict") or item.get("decision") or "UNSET").strip().upper()
+        if not slug or verdict not in {"BUY", "SKIP", "WATCH", "REFUND", "UNSET"}:
+            raise ValueError(f"Invalid AI verdict item: {item!r}")
+        reason = str(item.get("reason") or item.get("rationale") or "").strip()
+        lines.append(f"• {slug}: {verdict}{(' — ' + reason) if reason else ''}")
+    summary = f"🤖 AppSumo AI Pool Verdict ({datetime.datetime.now(datetime.timezone.utc).isoformat()})"
+    return [
+        {"object": "block", "type": "heading_2", "heading_2": {"rich_text": [{"type": "text", "text": {"content": summary}}]}},
+        {"object": "block", "type": "callout", "callout": {"icon": {"type": "emoji", "emoji": "🧭"}, "rich_text": [{"type": "text", "text": {"content": f"AI 判决仅写入 Zone 2/3，Zone 1 人类指令原样保留。共 {len(lines)} 条。"}}]}},
+        *[{"object": "block", "type": "bulleted_list_item", "bulleted_list_item": {"rich_text": [{"type": "text", "text": {"content": line}}]}} for line in lines],
+    ]
+
+
+def apply_ai_verdict(
+    verdict_path: Path,
+    notion_page_id: str = DEFAULT_NOTION_PAGE_ID,
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Optionally write AI verdicts through the existing Zone 2/3 Notion owner."""
+    payload = json.loads(Path(verdict_path).read_text(encoding="utf-8"))
+    if not isinstance(payload, dict):
+        raise ValueError("AI verdict JSON root must be an object")
+    blocks = build_ai_verdict_notion_blocks(payload)
+    result = {"status": "prepared", "notion_synced": False, "zone1_protected": True, "verdict_count": len(blocks) - 2}
+    if not notion_page_id:
+        result["status"] = "skipped_no_notion_page"
+        return result
+    if not token:
+        token = os.getenv("NOTION_TOKEN") or os.getenv("NOTION_API_KEY")
+    if not token:
+        env_path = Path.home() / ".gemini/antigravity/skills/notion-mcp-connector/.env"
+        if env_path.exists():
+            for line in env_path.read_text(encoding="utf-8").splitlines():
+                if line.startswith("NOTION_TOKEN=") or line.startswith("NOTION_API_KEY="):
+                    token = line.split("=", 1)[1].strip().strip("\"'")
+                    break
+    if not token:
+        result["status"] = "skipped_missing_notion_token"
+        return result
+    result["notion_synced"] = bool(sync_co_maintained_notion_doc(
+        page_id=notion_page_id,
+        title="AppSumo AI Pool Verdict",
+        new_agent_blocks=blocks,
+        directives={"has_human_zone": True},
+        token=token,
+    ))
+    result["status"] = "applied" if result["notion_synced"] else "notion_sync_failed"
+    return result
 
 
 class DealAuditor:
@@ -1963,6 +2239,15 @@ def sync_co_maintained_notion_doc(
 
         # Always preserve block 0 (original prompt)
         if idx == 0:
+            if (
+                "【人工采购意向与协同反馈区" in txt
+                or "Human Directives & Feedback" in txt
+                or "【当前关注领域与愿望清单" in txt
+                or "【黑名单与绝对不买禁令" in txt
+                or "【近期新购/外部资产录入" in txt
+                or "【对往期推荐的反馈与批注" in txt
+            ):
+                has_human_zone = True
             continue
 
         # Human Zone Detection
@@ -1994,6 +2279,7 @@ def sync_co_maintained_notion_doc(
             or ("发现" in txt and "款真正填补空白能力的推荐软件" in txt)
             or "核心结论：当前全量目录暂无必须购买的 Deal" in txt
             or "🔍 查看详细过滤日志" in txt
+            or "🤖 AppSumo AI Pool Verdict" in txt
             or txt.startswith("• ")
         ):
             agent_block_ids.append(bid)
@@ -2001,7 +2287,11 @@ def sync_co_maintained_notion_doc(
                 m = re.search(r"\((\d{4}-\d{2}-\d{2}[^\)]*)\)", txt)
                 if m:
                     prior_date_str = m.group(1).split()[0]
-            elif txt.startswith("• ") and ("($" in txt or "⭐️" in txt):
+            elif "🤖 AppSumo AI Pool Verdict" in txt:
+                m = re.search(r"\((\d{4}-\d{2}-\d{2}[^\)]*)\)", txt)
+                if m:
+                    prior_date_str = m.group(1).split()[0]
+            elif txt.startswith("• ") and ("($" in txt or "⭐️" in txt or prior_date_str):
                 prior_summary_items.append(txt.split(":", 1)[0].replace("• ", "").strip())
 
     # Build prior archive entry if we detected older recommendations
@@ -2879,16 +3169,45 @@ def main():
     parser = argparse.ArgumentParser(description="AppSumo Weekly Buy Advisor")
     parser.add_argument("--explain", type=str, default="", help="Inspect and explain decision for a specific deal slug or URL")
     parser.add_argument("--assets-file", default=str(DEFAULT_ASSETS_MD), help="Path to appsumo_purchased_assets.md")
+    parser.add_argument("--db-path", default=str(DEFAULT_APPSUMO_DB), help="Path to the local AppSumo SQLite snapshot")
     parser.add_argument("--notion-page-id", default=DEFAULT_NOTION_PAGE_ID, help="Target Notion Task Page ID")
     parser.add_argument("--limit", type=int, default=0, help="Number of deals to audit (0 fetches all, default: 0)")
     parser.add_argument("--scan-mode", default="all_catalog", choices=["all_catalog", "ideal"], help="Scan mode: all_catalog (default) or ideal")
     parser.add_argument("--dry-run", action="store_true", help="Audit without saving state or pushing Notion")
     parser.add_argument("--no-slack", action="store_true", help="Skip sending Slack summary notification")
     parser.add_argument("--redeliver", action="store_true", help="Re-deliver notifications from latest state/receipt without re-auditing")
+    parser.add_argument("--export-ai-pool", action="store_true", help="Export objective hard-fact AI candidate pool from the latest SQLite snapshot")
+    parser.add_argument("--apply-ai-verdict", type=str, default="", help="Apply an AI verdict JSON to Notion Zone 2/3 only")
+    parser.add_argument("--legacy-slack", action="store_true", help="Opt into legacy keyword/rules pipeline and Slack delivery")
     parser.add_argument("--force", action="store_true", help="Bypass weekly success marker")
     parser.add_argument("--json", action="store_true", help="Emit raw JSON")
 
     args = parser.parse_args()
+
+    if args.export_ai_pool and args.apply_ai_verdict:
+        parser.error("--export-ai-pool and --apply-ai-verdict are mutually exclusive")
+
+    if args.export_ai_pool:
+        token = os.getenv("NOTION_TOKEN") or os.getenv("NOTION_API_KEY")
+        if not token:
+            env_path = Path.home() / ".gemini/antigravity/skills/notion-mcp-connector/.env"
+            if env_path.exists():
+                for line in env_path.read_text(encoding="utf-8").splitlines():
+                    if line.startswith("NOTION_TOKEN=") or line.startswith("NOTION_API_KEY="):
+                        token = line.split("=", 1)[1].strip().strip("\"'")
+                        break
+        directives = fetch_cloud_doc_directives(args.notion_page_id, token) if token and args.notion_page_id else {}
+        result = export_ai_pool(Path(args.db_path), Path(DEFAULT_PURCHASES_MD), directives)
+        print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        return
+
+    if args.apply_ai_verdict:
+        result = apply_ai_verdict(Path(args.apply_ai_verdict), notion_page_id=args.notion_page_id)
+        if args.json:
+            print(json.dumps(result, ensure_ascii=False, separators=(",", ":")))
+        else:
+            print(f"AppSumo AI Pool verdict: {result['status']} (Zone 1 protected)")
+        return
 
     if args.explain:
         explain_deal(
@@ -2903,7 +3222,7 @@ def main():
         res = redeliver_notifications(
             state_dir=state_dir,
             notion_page_id=args.notion_page_id,
-            notify_slack=not args.no_slack,
+            notify_slack=bool(args.legacy_slack and not args.no_slack),
         )
         if args.json:
             print(json.dumps(res, indent=2, ensure_ascii=False))
@@ -2920,7 +3239,7 @@ def main():
         dry_run=args.dry_run,
         as_json=args.json,
         force=args.force,
-        notify_slack=not args.no_slack,
+        notify_slack=bool(args.legacy_slack and not args.no_slack),
     )
 
     if args.json:

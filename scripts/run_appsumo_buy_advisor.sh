@@ -8,6 +8,35 @@ mkdir -p "$LOG_DIR"
 
 echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Starting AppSumo Weekly Buy Advisor Cadence ==="
 
+# The AI-pool handoff is the safe default. The previous keyword/rating pipeline
+# and its Slack delivery are opt-in only via --legacy-slack.
+LEGACY_SLACK=false
+FORWARD_ARGS=()
+for arg in "$@"; do
+  if [ "$arg" = "--legacy-slack" ]; then
+    LEGACY_SLACK=true
+  else
+    FORWARD_ARGS+=("$arg")
+  fi
+done
+
+if [ "$LEGACY_SLACK" = "false" ]; then
+  EXPORT_OUTPUT="$(mktemp "${TMPDIR:-/tmp}/appsumo-ai-pool.XXXXXX")"
+  trap 'rm -f "$EXPORT_OUTPUT"' EXIT
+  if ! python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" --export-ai-pool --json "${FORWARD_ARGS[@]}" > "$EXPORT_OUTPUT"; then
+    cat "$EXPORT_OUTPUT"
+    echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export failed ===" >&2
+    exit 1
+  fi
+  cat "$EXPORT_OUTPUT"
+  if grep -q '"status":"ready"' "$EXPORT_OUTPUT"; then
+    echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export completed (Slack disabled) ==="
+    exit 0
+  fi
+  echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AI Pool export blocked; no success claim ===" >&2
+  exit 2
+fi
+
 # Auto-detect local proxy port for robust overseas network traversal and DNS fallback
 if [ -z "${http_proxy:-}" ] && [ -z "${HTTP_PROXY:-}" ]; then
   for port in 7897 7890; do
@@ -30,7 +59,7 @@ fi
 WEEK_MARKER="$REPO_ROOT/.run/cadence/CAD-20261007-appsumo-weekly-buy-advisor/$(date -u +%G-W%V).success"
 FORCE=false
 DRY_RUN=false
-for arg in "$@"; do
+for arg in "${FORWARD_ARGS[@]}"; do
   if [ "$arg" = "--force" ]; then
     FORCE=true
   elif [ "$arg" = "--dry-run" ]; then
@@ -40,7 +69,7 @@ done
 
 if [ -f "$WEEK_MARKER" ] && [ "$FORCE" = "false" ] && [ "$DRY_RUN" = "false" ]; then
   echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] Weekly success marker present: skipping redundant network sync ==="
-  python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" "$@"
+  python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" "${FORWARD_ARGS[@]}" --legacy-slack
   echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AppSumo Weekly Buy Advisor Cadence Gracefully Skipped ==="
   exit 0
 fi
@@ -49,6 +78,6 @@ fi
 "$REPO_ROOT/appsumo" deals sync || true
 
 # 3. Run asset-aware Buy Advisor & Deduplication Engine
-python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" "$@"
+python3 "$REPO_ROOT/scripts/appsumo_buy_advisor.py" "${FORWARD_ARGS[@]}" --legacy-slack
 
 echo "=== [$(date '+%Y-%m-%d %H:%M:%S')] AppSumo Weekly Buy Advisor Cadence Completed Successfully ==="

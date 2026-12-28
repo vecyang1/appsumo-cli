@@ -1,5 +1,12 @@
 # Changelog
 
+## [2026-12-28] - 2026-12-28
+
+### Added
+- **Objective AppSumo AI Pool Handoff**: Added `--export-ai-pool --json` for latest-complete SQLite snapshot exports using only software classification, non-refunded ownership, 2nd Brain SKIP/REFUND archives, and Notion Zone 1 blacklist facts. The export keeps low-review new software, never sends Slack, and emits a Zone 1 human-instruction pointer.
+- **Optional Verdict Apply**: Added `--apply-ai-verdict` for non-destructive Notion Zone 2/3 writes with Zone 1 preservation and historical AI verdict archiving.
+- **Safe Cadence Default**: `scripts/run_appsumo_buy_advisor.sh` now defaults to the AI-pool export. Legacy keyword/rules and Slack delivery require explicit `--legacy-slack`.
+
 ## [2026-12-04] - 2026-12-04
 
 ### Maintenance

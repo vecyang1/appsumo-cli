@@ -1,0 +1,20 @@
+{
+  "schema_version": "appsumo.ai.ledger.v1",
+  "owner": "CAD-20261007-appsumo-weekly-buy-advisor",
+  "source_command": "python3 scripts/appsumo_buy_advisor.py --export-ai-pool --json",
+  "zone1_policy": "read_only_preserve",
+  "last_export": {
+    "observed_at": "2026-12-28T05:05:29Z",
+    "snapshot_at": "2026-12-28T01:17:28.382859000Z",
+    "snapshot_rows": 544,
+    "candidate_count": 463,
+    "excluded": {
+      "non_software": 52,
+      "purchased": 22,
+      "evaluated_skip_refund": 7,
+      "zone1_blacklist": 0
+    },
+    "zone1_policy": "read_only_preserve"
+  },
+  "entries": []
+}
