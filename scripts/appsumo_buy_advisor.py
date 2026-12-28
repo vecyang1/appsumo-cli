@@ -500,24 +500,6 @@ def load_evaluated_skip_decisions(purchases_md: Path = DEFAULT_PURCHASES_MD) -> 
     return decisions
 
 
-def _coerce_json_list(value: Any) -> List[str]:
-    """Decode a catalog JSON/list field without applying recommendation rules."""
-    if isinstance(value, list):
-        return [str(item).strip() for item in value if str(item).strip()]
-    if isinstance(value, str):
-        raw = value.strip()
-        if not raw:
-            return []
-        try:
-            decoded = json.loads(raw)
-            if isinstance(decoded, list):
-                return [str(item).strip() for item in decoded if str(item).strip()]
-        except (TypeError, ValueError, json.JSONDecodeError):
-            pass
-        return [item.strip() for item in re.split(r"[,;|]", raw) if item.strip()]
-    return []
-
-
 def _deal_has_software_classification(deal: Dict[str, Any]) -> bool:
     """Return only the objective software classification fact for AI-pool export."""
     raw = deal.get("raw_json")
@@ -597,10 +579,17 @@ def load_purchased_asset_facts(db_path: Path = DEFAULT_APPSUMO_DB) -> Dict[str, 
         return {"slugs": set(), "names": set()}
     conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
     try:
-        rows = conn.execute(
-            "SELECT name,slug,status,is_refunded FROM products "
-            "WHERE COALESCE(is_refunded, 0) = 0 AND lower(COALESCE(status,'')) <> 'refunded'"
-        ).fetchall()
+        try:
+            rows = conn.execute(
+                "SELECT name,slug,status,is_refunded FROM products "
+                "WHERE COALESCE(is_refunded, 0) = 0 AND lower(COALESCE(status,'')) <> 'refunded'"
+            ).fetchall()
+        except sqlite3.OperationalError:
+            # Older fixture snapshots may predate the explicit refund column.
+            rows = conn.execute(
+                "SELECT name,slug,status FROM products "
+                "WHERE lower(COALESCE(status,'')) <> 'refunded'"
+            ).fetchall()
         return {
             "slugs": {str(row[1]).strip().lower() for row in rows if row[1]},
             "names": {str(row[0]).strip().lower() for row in rows if row[0]},
@@ -2280,7 +2269,11 @@ def sync_co_maintained_notion_doc(
                 m = re.search(r"\((\d{4}-\d{2}-\d{2}[^\)]*)\)", txt)
                 if m:
                     prior_date_str = m.group(1).split()[0]
-            elif txt.startswith("• ") and ("($" in txt or "⭐️" in txt):
+            elif "🤖 AppSumo AI Pool Verdict" in txt:
+                m = re.search(r"\((\d{4}-\d{2}-\d{2}[^\)]*)\)", txt)
+                if m:
+                    prior_date_str = m.group(1).split()[0]
+            elif txt.startswith("• ") and ("($" in txt or "⭐️" in txt or prior_date_str):
                 prior_summary_items.append(txt.split(":", 1)[0].replace("• ", "").strip())
 
     # Build prior archive entry if we detected older recommendations
