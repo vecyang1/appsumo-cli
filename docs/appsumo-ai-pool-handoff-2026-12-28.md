@@ -32,3 +32,9 @@ Live Notion mutation, Slack posting, and real AppSumo purchase data are not perf
 ## Handoff
 
 Implementation branch: `codex/appsumo-ai-pool-handoff` in `/private/tmp/appsumo-handoff.jxzfaG`. Main checkout and prior scheduler state are read-only. Final handoff records PR URL, merge hash, test exit codes, cadence validation, and any remaining boundary.
+
+## Progress and evidence
+
+- The real local snapshot read completed at `2026-12-28T01:17:28.382859000Z` with 544/544 rows. The export returned 463 objective candidates after 52 non-software, 22 non-refunded purchased, and 7 archived SKIP/REFUND exclusions. Zone 1 was read and no Slack key or delivery path appeared in the export.
+- `pytest -q` passed 70 tests. `go test ./...`, `go test -race ./...`, and `go vet ./...` passed. `ruff` core F/E9 checks pass after excluding one pre-existing F541 style finding. Graphify was resynchronized after edits and GitNexus compare reported the expected advisor/notion flow changes.
+- Cadence validation was run against the requested registry. The validator currently rejects the requested new values `migrated_to_orca`, `orca_automation_runs_in_new`, `runs_in_new`, and `orca` because its global vocabulary has not yet admitted Orca. The requested registry text is preserved exactly, and this is an explicit handoff boundary rather than a fabricated green result.

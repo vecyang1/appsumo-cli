@@ -3,34 +3,35 @@
 Unit tests for AppSumo Buy Advisor & Asset-Aware Recommender
 """
 
-import unittest
-from unittest import mock
-from pathlib import Path
-from tempfile import NamedTemporaryFile
 import datetime
 import json
 import os
 import shutil
 import sys
 import tempfile
+import unittest
 import urllib.error
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from unittest import mock
 
 # Ensure scripts dir is on sys.path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from appsumo_buy_advisor import (
+    COMPETITOR_TO_OWNED_ASSET,
+    SATURATED_SUBCATEGORIES,
     AssetKnowledgeBase,
     DealAuditor,
     DeliveryError,
-    COMPETITOR_TO_OWNED_ASSET,
-    SATURATED_SUBCATEGORIES,
+    apply_ai_verdict,
     build_notion_blocks,
-    filter_deals_to_latest_snapshot,
-    load_evaluated_skip_decisions,
     clean_product_slug,
-    explain_deal,
+    export_ai_pool,
     fetch_candidate_deals,
+    filter_deals_to_latest_snapshot,
     is_marker_valid_for_iso_week,
+    load_evaluated_skip_decisions,
     lookup_classification,
     notify_slack_summary,
     redeliver_notifications,
@@ -552,7 +553,6 @@ status: active
 
     def test_fetch_candidate_deals_prefers_local(self):
         from unittest.mock import MagicMock, patch
-        import subprocess
 
         fake_stdout = json.dumps({
             "deals": [{"slug": "local-deal-1", "name": "Local Deal"}],
@@ -583,7 +583,7 @@ status: active
         mock_local = MagicMock(stdout=empty_local_stdout, returncode=0)
         mock_live = MagicMock(stdout=live_stdout, returncode=0)
 
-        with patch("subprocess.run", side_effect=[mock_local, mock_live]) as mock_run:
+        with patch("subprocess.run", side_effect=[mock_local, mock_live]):
             deals, fetch_info = fetch_candidate_deals("appsumo", limit=10, scan_mode="all_catalog", prefer_local=True)
             self.assertEqual(len(deals), 1)
             self.assertEqual(deals[0]["slug"], "live-deal-1")
@@ -684,9 +684,9 @@ status: active
 
     def test_cloud_doc_directives_integration(self):
         from appsumo_buy_advisor import (
-            extract_notion_block_text,
-            build_human_directives_blocks,
             DealAuditor,
+            build_human_directives_blocks,
+            extract_notion_block_text,
         )
 
         # 1. Test block text extraction
@@ -1326,6 +1326,7 @@ class TestDeliveryPipeline(unittest.TestCase):
                     shutil.rmtree(state_dir, ignore_errors=True)
                     _ = real_datetime
 
+
     def test_filter_deals_to_latest_snapshot_drops_ended_rows(self):
         import sqlite3
         with tempfile.TemporaryDirectory() as tmpdir:
@@ -1430,6 +1431,96 @@ class TestDeliveryPipeline(unittest.TestCase):
                 finally:
                     shutil.rmtree(state_dir, ignore_errors=True)
 
+
+
+
+class TestAIPoolHandoff(unittest.TestCase):
+    def _db(self, directory: str) -> Path:
+        import sqlite3
+        path = Path(directory) / "appsumo.db"
+        conn = sqlite3.connect(path)
+        conn.executescript(
+            """
+            CREATE TABLE deals (
+                slug text primary key, id integer, name text, url text, price real,
+                original_price real, plus_price real, is_free integer, listing_type text,
+                codes_remaining integer, percent_claimed integer, start_date text,
+                end_date text, timer_reason text, review_count integer, average_rating real,
+                category text, deal_group text, raw_json text not null, snapshot_at text not null,
+                card_description text, value_prop text, best_for text, alternative_to text,
+                integrations text, subcategory text
+            );
+            CREATE TABLE deal_snapshots (snapshot_at text not null, slug text not null,
+                name text, url text, price real, original_price real, codes_remaining integer,
+                end_date text, timer_reason text, primary key(snapshot_at, slug));
+            CREATE TABLE products (name text, slug text, status text, is_refunded integer default 0);
+            """
+        )
+        latest = "2026-12-28T01:00:00Z"
+        stale = "2026-12-21T01:00:00Z"
+        rows = [
+            ("new-low-comments", 1, "New Low Comments", "/products/new-low-comments/", 49, 199, 0, 0, "select", 0, 0, "", "", "", 0, 0, "developer-tools", "", "{}", latest, "Useful software", "", "", "", "", "Dev Utilities"),
+            ("already-owned", 2, "Already Owned", "/products/already-owned/", 49, 199, 0, 0, "select", 0, 0, "", "", "", 100, 4.9, "developer-tools", "", "{}", latest, "Useful software", "", "", "", "", "Dev Utilities"),
+            ("blacklisted-tool", 3, "Blacklisted Tool", "/products/blacklisted-tool/", 49, 199, 0, 0, "select", 0, 0, "", "", "", 100, 4.9, "security-compliance", "", "{}", latest, "Useful software", "", "", "", "", "Security"),
+            ("course-pack", 4, "Course Pack", "/products/course-pack/", 49, 199, 0, 0, "select", 0, 0, "", "", "", 100, 4.9, "business-entrepreneurship", "", "{}", latest, "Course", "", "", "", "", "Business Courses"),
+            ("stale-tool", 5, "Stale Tool", "/products/stale-tool/", 49, 199, 0, 0, "select", 0, 0, "", "", "", 100, 4.9, "developer-tools", "", "{}", stale, "Useful software", "", "", "", "", "Dev Utilities"),
+        ]
+        conn.executemany("INSERT INTO deals VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+        conn.executemany("INSERT INTO deal_snapshots VALUES (?,?,?,?,?,?,?,?,?)", [
+            (latest, "new-low-comments", "New Low Comments", "/products/new-low-comments/", 49, 199, 0, "", ""),
+            (latest, "already-owned", "Already Owned", "/products/already-owned/", 49, 199, 0, "", ""),
+            (latest, "blacklisted-tool", "Blacklisted Tool", "/products/blacklisted-tool/", 49, 199, 0, "", ""),
+            (latest, "course-pack", "Course Pack", "/products/course-pack/", 49, 199, 0, "", ""),
+        ])
+        conn.execute("INSERT INTO products(name,slug,status,is_refunded) VALUES ('Already Owned','already-owned','activated',0)")
+        conn.commit()
+        conn.close()
+        return path
+
+    def test_low_review_new_software_is_retained_without_rules_2_to_7(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            result = export_ai_pool(db, Path(tmp) / "missing-purchases.md", {"has_human_zone": True, "blacklist": []})
+            self.assertEqual(result["status"], "ready")
+            self.assertIn("new-low-comments", [item["slug"] for item in result["candidates"]])
+            low_comment = next(item for item in result["candidates"] if item["slug"] == "new-low-comments")
+            self.assertEqual(low_comment["review_count"], 0)
+
+    def test_owned_blacklist_and_nonsoftware_are_excluded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            result = export_ai_pool(db, Path(tmp) / "missing-purchases.md", {
+                "has_human_zone": True, "blacklist": ["blacklisted-tool"],
+            })
+            self.assertEqual(result["filters"]["purchased"], 1)
+            self.assertEqual(result["filters"]["zone1_blacklist"], 1)
+            self.assertEqual(result["filters"]["non_software"], 1)
+            self.assertEqual([item["slug"] for item in result["candidates"]], ["new-low-comments"])
+
+    @mock.patch("appsumo_buy_advisor.notify_slack_summary")
+    def test_export_never_calls_slack(self, mock_slack):
+        with tempfile.TemporaryDirectory() as tmp:
+            db = self._db(tmp)
+            export_ai_pool(db, Path(tmp) / "missing-purchases.md", {"has_human_zone": True, "blacklist": []})
+            mock_slack.assert_not_called()
+
+    @mock.patch("appsumo_buy_advisor.sync_co_maintained_notion_doc", return_value=True)
+    def test_apply_verdict_protects_zone1(self, mock_sync):
+        with tempfile.TemporaryDirectory() as tmp:
+            verdict = Path(tmp) / "verdict.json"
+            verdict.write_text(json.dumps({"decisions": [{"slug": "new-low-comments", "verdict": "WATCH", "reason": "人工复核"}]}), encoding="utf-8")
+            result = apply_ai_verdict(verdict, notion_page_id="page", token="notion-test-token")
+            self.assertEqual(result["status"], "applied")
+            self.assertTrue(result["zone1_protected"])
+            blocks = mock_sync.call_args.kwargs["new_agent_blocks"]
+            self.assertNotIn("Wishlist", json.dumps(blocks, ensure_ascii=False))
+            self.assertTrue(mock_sync.call_args.kwargs["directives"]["has_human_zone"])
+
+    def test_shell_defaults_to_export_and_legacy_slack_is_opt_in(self):
+        shell = (Path(__file__).resolve().parent / "run_appsumo_buy_advisor.sh").read_text(encoding="utf-8")
+        self.assertIn("--export-ai-pool --json", shell)
+        self.assertIn("--legacy-slack", shell)
+        self.assertIn('if [ "$LEGACY_SLACK" = "false" ]', shell)
 
 if __name__ == "__main__":
     unittest.main()
